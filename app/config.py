@@ -85,3 +85,12 @@ CORS_ORIGINS = [
 ROUTER_MODEL_NAME = os.getenv("ROUTER_MODEL_NAME", FALLBACK_MODEL_NAME)
 ENABLE_JINA_FALLBACK = os.getenv("ENABLE_JINA_FALLBACK", "false").lower() in {"true", "1", "yes"}
 GITHUB_READ_TOKEN = os.getenv("GITHUB_READ_TOKEN")
+
+# LinkedIn / Job Search MCP Configuration
+JSEARCH_RAPIDAPI_KEY = os.getenv("JSEARCH_RAPIDAPI_KEY")
+SERPAPI_API_KEY = os.getenv("SERPAPI_API_KEY")
+LINKEDIN_MCP_TRANSPORT = os.getenv("LINKEDIN_MCP_TRANSPORT", "streamable-http").strip().lower()
+LINKEDIN_MCP_HOST = os.getenv("LINKEDIN_MCP_HOST", "127.0.0.1").strip()
+LINKEDIN_MCP_PORT = int(os.getenv("LINKEDIN_MCP_PORT", "8001"))
+LINKEDIN_MCP_URL = os.getenv("LINKEDIN_MCP_URL", f"http://{LINKEDIN_MCP_HOST}:{LINKEDIN_MCP_PORT}/mcp")
+JOB_CACHE_TTL_SECONDS = int(os.getenv("JOB_CACHE_TTL_SECONDS", "900"))
