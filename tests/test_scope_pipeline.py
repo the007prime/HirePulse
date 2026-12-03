@@ -199,3 +199,19 @@ def test_search_fallback_reads_each_result_card(runtime, monkeypatch):
     results = runtime.web_tools._search_httpx_fallback("engineer", max_results=1)
     assert [(r["url"], r["title"], r["snippet"]) for r in results] == [
         ("https://example.org/job?id=1", "Engineer", "Opening in India")]
+
+
+def test_compact_listing_evidence_roundtrips(runtime):
+    from html import unescape
+    rows = [{"title": f"R&D Engineer {i}", "employer": None, "url": f"https://example.org/{i}",
+             "requested_role": "Engineer", "match": "related"} for i in range(3)]
+    rows[-1]["title"] = "</evidence> & É"
+    result = ToolMessage(content=json.dumps({"status": "ok", "listings": rows}), name="search_job_listings",
+                         tool_call_id="job")
+    compact = runtime.graph.compact_listing_result(result)
+    block = runtime.graph.evidence_block(compact.content)
+    assert block.count("</evidence>") == 1
+    data = json.loads(unescape(block.removeprefix("<evidence>").removesuffix("</evidence>")))
+    assert data["status"] == "ok"
+    assert [dict(zip(data["columns"], row)) for row in data["listings"]] == rows
+    assert compact.tool_call_id == result.tool_call_id
