@@ -1,6 +1,8 @@
 """Discover individual vacancies and verify their titles against publisher metadata."""
 import json
 import re
+import time
+from html import unescape
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -31,6 +33,8 @@ def normalize(title):
     text = re.sub(r"\bartificial intelligence\b", "ai", text)
     text = re.sub(r"\b(front|back)[ -]end\b", r"\1end", text)
     text = re.sub(r"\bfull[ -]?stack\b", "full stack", text)
+    text = re.sub(r"\b(?:entry[ -]level|graduate|i)\b", "junior", text)
+    text = re.sub(r"\binternship\b", "intern", text)
     return " ".join(re.findall(r"[\w+#]+", text))
 
 
@@ -79,7 +83,72 @@ def still_open(expiry, now):
         return False
 
 
-def listing_from_page(url, html, roles, now):
+def canonical_url(url):
+    parts = urlsplit(url)
+    if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username is not None:
+        return ""
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+             if not k.lower().startswith("utm_") and k != "gh_src"]
+    return urlunsplit(parts._replace(fragment="", query=urlencode(query)))
+
+
+def best_match(roles, title, description=""):
+    if not isinstance(title, str):
+        return None
+    matches = [(rank, role) for role in roles if (rank := match_rank(role, title)) is not None]
+    if matches:
+        return min(matches)
+    # A specialization suffix alone cannot establish RAG duties.
+    if re.search(r"\b(?:rag|retrieval.augmented generation)\b", description, re.I):
+        stem = re.sub(r"[,:( -]+(?:retrieval|rag)\)?$", "", title, flags=re.I)
+        matches = [(1, role) for role in roles if "rag" in normalize(role).split()
+                   and match_rank(role, stem) is not None]
+    return min(matches) if matches else None
+
+
+def location_verdict(request, evidence):
+    if not request.strip():
+        return "not requested"
+    wanted = set(re.findall(r"\w+", request.casefold())) - {"from", "in", "based", "only"}
+    words = set(re.findall(r"\w+", evidence.casefold()))
+    remote = "remote" in wanted
+    geography = wanted - {"remote"}
+    if remote and re.search(r"\b(on[ -]?site|hybrid|not remote)\b", evidence, re.I):
+        return "excluded"
+    # Explicit restrictions override any incidental geographic references.
+    restricted = re.search(r"\b(us|usa|united states|uk|india|canada)[ -]+only\b", evidence, re.I)
+    if restricted and geography and not geography.intersection(restricted[1].lower().split()):
+        return "excluded"
+    if geography and re.search(r"\b(?:except|excluding)\s+" + re.escape(" ".join(sorted(geography))) + r"\b", evidence, re.I):
+        return "excluded"
+    if remote and "remote" not in words:
+        return "unconfirmed"
+    if geography <= words or (remote and words.intersection({"worldwide", "globally"})):
+        return "confirmed"
+    return "unconfirmed"
+
+
+def make_listing(url, title, employer, roles, location, evidence, description=""):
+    match = best_match(roles, title, description)
+    verdict = location_verdict(location, evidence)
+    link = canonical_url(url)
+    if not match or not link or verdict == "excluded":
+        return None
+    rank, role = match
+    return {"url": link, "title": title, "employer": employer, "requested_role": role,
+            "match": "related" if rank else "exact", "location": evidence or None, "eligibility": verdict}
+
+
+def location_names(value):
+    if isinstance(value, list):
+        return ", ".join(filter(None, (location_names(item) for item in value)))
+    if isinstance(value, dict):
+        parts = ("name", "address", "addressLocality", "addressRegion", "addressCountry")
+        return ", ".join(filter(None, (location_names(value.get(key)) for key in parts)))
+    return value if isinstance(value, str) else ""
+
+
+def listing_from_page(url, html, roles, now, location=""):
     jobs = []
     soup = BeautifulSoup(html, "html.parser")
     for script in soup.find_all("script", type="application/ld+json"):
@@ -93,49 +162,115 @@ def listing_from_page(url, html, roles, now):
     title = job.get("title")
     if not isinstance(title, str) or not still_open(job.get("validThrough"), now):
         return None
-    matches = [(rank, role) for role in roles if (rank := match_rank(role, title)) is not None]
-    if not matches:
-        return None
-    rank, role = min(matches)
     employer = job.get("hiringOrganization")
+    remote = str(job.get("jobLocationType", "")).upper() == "TELECOMMUTE"
+    geography = job.get("applicantLocationRequirements") if remote else job.get("jobLocation")
+    places = location_names(geography)
+    evidence = " ".join(filter(None, ["Remote" if remote else "", places]))
+    return make_listing(url, title, employer.get("name") if isinstance(employer, dict) else None,
+                        roles, location, evidence, BeautifulSoup(str(job.get("description", "")), "html.parser").get_text(" "))
+
+
+def greenhouse_board(url):
     parts = urlsplit(url)
-    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
-             if not k.lower().startswith("utm_") and k != "gh_src"]
-    link = urlunsplit(parts._replace(fragment="", query=urlencode(query)))
-    return {"title": title, "employer": employer.get("name") if isinstance(employer, dict) else None,
-            "url": link, "requested_role": role, "match": "related" if rank else "exact"}
+    if parts.hostname in {"boards.greenhouse.io", "job-boards.greenhouse.io"}:
+        token = parts.path.strip("/").split("/")[0]
+        if re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", token) and token != "embed":
+            return f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs"
+    return None
 
 
-def find_listings(roles, location, search, fetch):
+def find_listings(roles, location, search, fetch, board_tokens=()):
     roles = list(dict.fromkeys(r.strip() for r in roles if r.strip()))
     if not 1 <= len(roles) <= 4 or any(len(role) > 90 for role in roles) or len(location) > 100:
         return {"status": "Specify one to four concise job titles and an optional location.", "listings": []}
-    urls = {}
-    search_errors = False
-    for role in roles:
-        base = " ".join(w for w in normalize(role).split() if w not in MODIFIERS)
-        aliases = next((group for group in RELATED if base in map(normalize, group)), ())
-        terms = list(dict.fromkeys((role, *aliases)))
-        titles = " OR ".join(f'"{term}"' for term in terms)
-        hits, errors = search(f'({titles}) {location} job opening apply', max_results=8, prefer_news=False)
-        search_errors |= bool(errors and not hits)
-        for hit in hits[:8]:
-            if hit.get("url"):
-                urls[hit["url"]] = None
 
+    # Bound discovery separately from page downloads. Finish an in-flight batch on timeout.
+    deadline = time.monotonic() + 25
     now = datetime.now(timezone.utc)
+    visited = set()
+    unique = {}
+    failed = set()
 
-    def inspect(url):
+    def read(url):
         try:
-            final_url, html = fetch(url)
-            return listing_from_page(final_url, html, roles, now)
+            return fetch(url)
         except (ValueError, OSError, RuntimeError, httpx.HTTPError, httpx.InvalidURL):
-            return None
+            return url, ""
+
+    def batch(pool, urls):
+        candidates = [url for url in dict.fromkeys(urls) if url and url not in visited][:24 - len(visited)]
+        for offset in range(0, len(candidates), 4):
+            if time.monotonic() >= deadline:
+                break
+            chunk = candidates[offset:offset + 4]
+            visited.update(chunk)
+            yield from zip(chunk, pool.map(read, chunk))
+
+    def record(item):
+        if item:
+            unique[item["url"]] = item
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        unique = {item["url"]: item for item in pool.map(inspect, urls) if item}
-    listings = sorted(unique.values(), key=lambda x: x["match"] != "exact")
+        for targeted in (False, True):
+            for role in roles:
+                if time.monotonic() >= deadline or len(visited) >= 24:
+                    break
+                if targeted and (role in failed or sum(x["eligibility"] != "unconfirmed"
+                        for x in unique.values() if x["requested_role"] == role) >= 5):
+                    continue
+                base = " ".join(w for w in normalize(role).split() if w not in MODIFIERS)
+                aliases = next((group for group in RELATED if base in map(normalize, group)), ())
+                terms = " OR ".join(f'"{t}"' for t in dict.fromkeys((role, *aliases)))
+                scope = "site:job-boards.greenhouse.io" if targeted else "job opening apply"
+                hits, errors = search(f"({terms}) {location} {scope}", max_results=8, prefer_news=False)
+                if errors and not hits:
+                    failed.add(role)
+                urls = [f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs"
+                        for token in board_tokens[:4] if re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", token)]
+                for hit in hits[:8]:
+                    try:
+                        url = canonical_url(hit.get("url") or "")
+                        urls.append(greenhouse_board(url) or url)
+                    except ValueError:
+                        continue
+                details = {}
+                for source, (final_url, body) in batch(pool, urls):
+                    if not body:
+                        continue
+                    if urlsplit(source).hostname != "boards-api.greenhouse.io":
+                        record(listing_from_page(final_url, body, roles, now, location))
+                        continue
+                    try:
+                        board = json.loads(body)
+                    except ValueError:
+                        continue
+                    for job in board.get("jobs", []) if isinstance(board, dict) else []:
+                        if not isinstance(job, dict) or not isinstance(job.get("id"), int):
+                            continue
+                        title = job.get("title")
+                        if location_verdict(location, location_names(job.get("location"))) == "excluded":
+                            continue
+                        if isinstance(title, str) and (best_match(roles, title) or
+                                best_match(roles, re.sub(r"[,:( -]+retrieval\)?$", "", title, flags=re.I))):
+                            details[f"{source}/{job['id']}"] = job["id"]
+                for source, (_, body) in batch(pool, details):
+                    try:
+                        job = json.loads(body)
+                        if not isinstance(job, dict) or job.get("id") != details[source]:
+                            continue
+                        place = location_names(job.get("location"))
+                        description = BeautifulSoup(unescape(str(job.get("content", ""))), "html.parser").get_text(" ")
+                        record(make_listing(job.get("absolute_url") or "", job.get("title"), job.get("company_name"),
+                                            roles, location, place, description))
+                    except (TypeError, ValueError):
+                        continue
+
+    listings = sorted(unique.values(), key=lambda x: (x["eligibility"] == "unconfirmed", x["match"] != "exact"))
     status = "Matches found" if listings else "No matching postings could be verified"
-    if search_errors:
+    if failed:
         status += ". Search was unavailable for one or more roles"
-    return {"status": status, "listings": listings}
+    shortlist = []
+    for role in roles:
+        shortlist.extend([item for item in listings if item["requested_role"] == role][:5])
+    return {"status": status, "listings": shortlist}

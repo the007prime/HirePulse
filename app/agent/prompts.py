@@ -15,7 +15,7 @@ TOOL_GUIDANCE = (
 
 ANSWER_GUIDANCE = (
     "List only openings returned by search_job_listings. Label exact and related titles, report empty results, "
-    "and verify location eligibility before claiming it. End web research with clickable links under ### Sources & Resources. "
+    "and label unconfirmed location eligibility separately. End web research with clickable links under ### Sources & Resources. "
     "For GitHub, cite the requested repo, substantiate its stack and describe other projects when asked. "
     "Offer career or ATS advice on GitHub only if requested. For resume reviews, assess formatting, technical depth, "
     "impact metrics, action verbs and keyword density. Ground ATS terms and advice in the candidate's projects and skills."

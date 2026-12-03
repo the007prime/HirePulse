@@ -145,10 +145,11 @@ def _run_web_search(query: str, max_results: int = 5, prefer_news: bool = True) 
 @tool
 def search_job_listings(roles: List[str], location: str = "") -> str:
     """Find vacancies for one to four user-requested job titles, including close title aliases.
-    Pass titles separately. Optional location narrows discovery only.
-    Returns title-verified individual postings and their source URLs.
+    Pass titles separately. Pass location and remote requirements together, e.g. "remote from India".
+    Returns posting links, role matches and publisher-supported or unconfirmed location eligibility.
     """
-    return json.dumps(find_listings(roles, location, _run_web_search, fetch_public_page), ensure_ascii=False)
+    boards = [token.strip() for token in os.getenv("GREENHOUSE_BOARD_TOKENS", "").split(",") if token.strip()]
+    return json.dumps(find_listings(roles, location, _run_web_search, fetch_public_page, boards), ensure_ascii=False)
 
 
 @tool

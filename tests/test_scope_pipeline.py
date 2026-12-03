@@ -215,3 +215,57 @@ def test_compact_listing_evidence_roundtrips(runtime):
     assert data["status"] == "ok"
     assert [dict(zip(data["columns"], row)) for row in data["listings"]] == rows
     assert compact.tool_call_id == result.tool_call_id
+
+
+def test_retry_discovers_board_and_verifies_details(runtime, monkeypatch):
+    tool = runtime.web_tools
+    board = "https://boards-api.greenhouse.io/v1/boards/acme/jobs"
+    search = Mock(side_effect=[
+        ([{"url": "https://example.org/article"}], []),
+        ([{"url": "https://job-boards.greenhouse.io/acme"},
+          {"url": "https://boards.greenhouse.io/acme/jobs/11"}], []),
+    ])
+    jobs = [{"id": i, "title": title, "location": {"name": place},
+             "absolute_url": f"https://example.org/jobs/{i}", "company_name": "Acme",
+             "content": "Build RAG pipelines."}
+            for i, title, place in [(11, "AI Engineer I, Retrieval", "Remote - India"),
+                                    (12, "Junior RAG Engineer", "Remote"),
+                                    (13, "Junior RAG Engineer", "Remote - US only"),
+                                    (14, "Senior RAG Engineer", "Remote - India")]]
+    pages = {"https://example.org/article": "<h1>Job search advice</h1>", board: json.dumps({"jobs": jobs})}
+    pages.update({f"{board}/{job['id']}": json.dumps(job) for job in jobs})
+    fetch = Mock(side_effect=lambda url: (url, pages[url]))
+    monkeypatch.setattr(tool, "_run_web_search", search)
+    monkeypatch.setattr(tool, "fetch_public_page", fetch)
+    result = json.loads(tool.search_job_listings.invoke({"roles": ["Junior RAG Engineer"], "location": "remote from India"}))
+    assert [(row["title"], row["eligibility"]) for row in result["listings"]] == [
+        ("AI Engineer I, Retrieval", "confirmed"), ("Junior RAG Engineer", "unconfirmed")]
+    fetched = [call.args[0] for call in fetch.call_args_list]
+    assert fetched.count(board) == 1 and f"{board}/14" not in fetched
+    assert search.call_count == 2
+
+
+def test_stop_after_five_eligible_matches(runtime, monkeypatch):
+    tool = runtime.web_tools
+    urls = [f"https://example.org/jobs/{i}" for i in range(5)]
+    search = Mock(return_value=([{"url": url} for url in urls], []))
+    posting = {"@type": "JobPosting", "title": "Backend Engineer", "jobLocationType": "TELECOMMUTE",
+               "applicantLocationRequirements": {"name": "India"}}
+    html = '<script type="application/ld+json">' + json.dumps(posting) + '</script>'
+    monkeypatch.setattr(tool, "_run_web_search", search)
+    monkeypatch.setattr(tool, "fetch_public_page", lambda url: (url, html))
+    result = json.loads(tool.search_job_listings.invoke({"roles": ["Backend Engineer"], "location": "remote from India"}))
+    assert [row["url"] for row in result["listings"] if row["eligibility"] == "confirmed"] == urls
+    search.assert_called_once()
+
+
+def test_configured_board_survives_search_outage(runtime, monkeypatch):
+    tool = runtime.web_tools
+    monkeypatch.setenv("GREENHOUSE_BOARD_TOKENS", "acme")
+    monkeypatch.setattr(tool, "_run_web_search", Mock(return_value=([], ["unavailable"])))
+    item = {"title": "Civil Engineer", "id": 1, "absolute_url": "https://example.org/job/1"}
+    def fetch(url):
+        return url, json.dumps({"jobs": [item]} if url.endswith("/jobs") else item)
+    monkeypatch.setattr(tool, "fetch_public_page", fetch)
+    data = json.loads(tool.search_job_listings.invoke({"roles": ["Civil Engineer"]}))
+    assert [row["url"] for row in data["listings"]] == [item["absolute_url"]]
