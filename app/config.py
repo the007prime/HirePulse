@@ -87,6 +87,7 @@ ENABLE_JINA_FALLBACK = os.getenv("ENABLE_JINA_FALLBACK", "false").lower() in {"t
 GITHUB_READ_TOKEN = os.getenv("GITHUB_READ_TOKEN")
 
 # LinkedIn / Job Search MCP Configuration
+JSEARCH_API_KEY = os.getenv("JSEARCH_API_KEY")
 JSEARCH_RAPIDAPI_KEY = os.getenv("JSEARCH_RAPIDAPI_KEY")
 SERPAPI_API_KEY = os.getenv("SERPAPI_API_KEY")
 LINKEDIN_MCP_TRANSPORT = os.getenv("LINKEDIN_MCP_TRANSPORT", "streamable-http").strip().lower()

@@ -1,17 +1,21 @@
 from __future__ import annotations
 
-import html
 import logging
 import os
 import re
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypedDict
-from urllib.parse import unquote
 
 import httpx
 
-from app.config import JOB_CACHE_TTL_SECONDS, JSEARCH_RAPIDAPI_KEY, SERPAPI_API_KEY, TAVILY_API_KEY
+from app.agent.tools.web_tools import _run_web_search
+from app.config import (
+    JOB_CACHE_TTL_SECONDS,
+    JSEARCH_API_KEY,
+    JSEARCH_RAPIDAPI_KEY,
+    SERPAPI_API_KEY,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +81,10 @@ def _build_query_text(
 
 
 def _format_jsearch_salary(item: Dict[str, Any]) -> str:
+    if item.get("job_salary_string"):
+        return str(item["job_salary_string"]).strip()
+    if item.get("job_salary"):
+        return str(item["job_salary"]).strip()
     min_sal = item.get("job_min_salary")
     max_sal = item.get("job_max_salary")
     currency = item.get("job_salary_currency") or ""
@@ -90,6 +98,17 @@ def _format_jsearch_salary(item: Dict[str, Any]) -> str:
     return " ".join(part for part in (currency, amount, period) if part).strip()
 
 
+def _pick_jsearch_apply_url(item: Dict[str, Any]) -> str:
+    """Prefer LinkedIn apply links from apply_options when available."""
+    for opt in item.get("apply_options") or []:
+        if not isinstance(opt, dict):
+            continue
+        link = opt.get("apply_link") or opt.get("link") or ""
+        if link and "linkedin.com" in link.lower():
+            return link
+    return item.get("job_apply_link") or item.get("job_google_link") or ""
+
+
 def _search_jsearch(
     query: str,
     location: str = "",
@@ -97,35 +116,49 @@ def _search_jsearch(
     experience_level: str = "",
     limit: int = 8,
 ) -> Tuple[List[JobListing], Optional[str]]:
-    """Tier 1: Search Google for Jobs listings (including LinkedIn) via RapidAPI JSearch."""
-    api_key = _get_setting("JSEARCH_RAPIDAPI_KEY", JSEARCH_RAPIDAPI_KEY)
+    """Tier 1: Search Google for Jobs listings via OpenWeb Ninja JSearch v2 or RapidAPI."""
+    direct_key = _get_setting("JSEARCH_API_KEY", JSEARCH_API_KEY)
+    rapid_key = _get_setting("JSEARCH_RAPIDAPI_KEY", JSEARCH_RAPIDAPI_KEY)
+    api_key = direct_key or rapid_key
     if not api_key:
-        return [], "JSearch skipped: JSEARCH_RAPIDAPI_KEY not configured."
+        return [], "JSearch skipped: JSEARCH_API_KEY / JSEARCH_RAPIDAPI_KEY not configured."
 
+    use_direct = bool(direct_key) or api_key.startswith("ak_")
     params: Dict[str, str] = {
         "query": _build_query_text(query, location, remote_only, experience_level),
-        "page": "1",
-        "num_pages": "1",
     }
+    if use_direct:
+        endpoint = "https://api.openwebninja.com/jsearch/search-v2"
+        headers = {"X-API-Key": api_key}
+    else:
+        endpoint = "https://jsearch.p.rapidapi.com/search"
+        params["page"] = "1"
+        params["num_pages"] = "1"
+        headers = {
+            "X-RapidAPI-Key": api_key,
+            "X-RapidAPI-Host": "jsearch.p.rapidapi.com",
+        }
     if remote_only:
         params["remote_jobs_only"] = "true"
 
-    headers = {
-        "X-RapidAPI-Key": api_key,
-        "X-RapidAPI-Host": "jsearch.p.rapidapi.com",
-    }
-
     try:
         with httpx.Client(timeout=PROVIDER_TIMEOUT_SECONDS) as client:
-            resp = client.get("https://jsearch.p.rapidapi.com/search", params=params, headers=headers)
+            resp = client.get(endpoint, params=params, headers=headers)
         if resp.status_code != 200:
             return [], f"JSearch returned HTTP {resp.status_code}."
         payload = resp.json()
     except Exception as exc:
         return [], f"JSearch request failed ({type(exc).__name__})."
 
-    items = payload.get("data") or []
-    if not isinstance(items, list) or not items:
+    raw_data = payload.get("data")
+    if isinstance(raw_data, dict):
+        items = raw_data.get("jobs") or []
+    elif isinstance(raw_data, list):
+        items = raw_data
+    else:
+        items = []
+
+    if not items:
         return [], "JSearch returned no job listings."
 
     jobs: List[JobListing] = []
@@ -134,7 +167,7 @@ def _search_jsearch(
             continue
         loc_parts = [item.get("job_city"), item.get("job_state"), item.get("job_country")]
         loc_text = item.get("job_location") or ", ".join(p for p in loc_parts if p) or "Not specified"
-        apply_url = item.get("job_apply_link") or item.get("job_google_link") or ""
+        apply_url = _pick_jsearch_apply_url(item)
         if not apply_url:
             continue
         jobs.append({
@@ -184,16 +217,11 @@ def _search_serpapi(
     if not api_key:
         return [], "SerpApi skipped: SERPAPI_API_KEY not configured."
 
-    search_terms = [experience_level.strip(), query.strip()]
-    if remote_only and "remote" not in query.lower():
-        search_terms.append("remote")
     params: Dict[str, str] = {
         "engine": "google_jobs",
-        "q": " ".join(t for t in search_terms if t),
+        "q": _build_query_text(query, location, remote_only, experience_level),
         "api_key": api_key,
     }
-    if location.strip():
-        params["location"] = location.strip()
 
     try:
         with httpx.Client(timeout=PROVIDER_TIMEOUT_SECONDS) as client:
@@ -249,93 +277,6 @@ def _parse_linkedin_web_title(raw_title: str) -> Tuple[str, str]:
     return cleaned or "LinkedIn Job Listing", "LinkedIn"
 
 
-def _strip_html(raw: str) -> str:
-    cleaned = re.sub(r"<[^>]+>", " ", raw or "")
-    return html.unescape(" ".join(cleaned.split()))
-
-
-def _public_web_search(query: str, max_results: int = 8) -> Tuple[List[Dict[str, str]], List[str]]:
-    """Run public web search waterfall (Tavily -> duckduckgo_search -> DuckDuckGo HTML)."""
-    notes: List[str] = []
-    tavily_key = _get_setting("TAVILY_API_KEY", TAVILY_API_KEY)
-    if tavily_key:
-        try:
-            from tavily import TavilyClient
-
-            res = TavilyClient(api_key=tavily_key).search(query=query, max_results=max_results)
-            hits = [
-                {
-                    "title": r.get("title", "LinkedIn Job Listing"),
-                    "url": r.get("url", ""),
-                    "snippet": r.get("content", ""),
-                    "date": r.get("published_date", "Recent"),
-                }
-                for r in res.get("results", [])
-                if r.get("url")
-            ]
-            if hits:
-                return hits, notes
-        except Exception as exc:
-            notes.append(f"Tavily notice: {type(exc).__name__}")
-
-    try:
-        from duckduckgo_search import DDGS
-
-        with DDGS() as ddgs:
-            results = list(ddgs.text(query, max_results=max_results))
-        hits = [
-            {
-                "title": r.get("title", "LinkedIn Job Listing"),
-                "url": r.get("href") or r.get("url", ""),
-                "snippet": r.get("body") or r.get("snippet", ""),
-                "date": "Recent",
-            }
-            for r in results
-            if r.get("href") or r.get("url")
-        ]
-        if hits:
-            return hits, notes
-    except Exception as exc:
-        notes.append(f"DDGS notice: {type(exc).__name__}")
-
-    try:
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-            ),
-            "Accept-Language": "en-US,en;q=0.9",
-        }
-        with httpx.Client(timeout=10.0, follow_redirects=True, headers=headers) as client:
-            resp = client.post("https://html.duckduckgo.com/html/", data={"q": query})
-        if resp.status_code == 200:
-            title_pat = re.compile(
-                r'<h2\s+class="result__title"[^>]*>\s*<a[^>]*href="(?P<url>[^"]+)"[^>]*>(?P<title>.*?)</a>',
-                re.DOTALL | re.I,
-            )
-            snip_pat = re.compile(
-                r'<a\s+class="result__snippet"[^>]*>(?P<snippet>.*?)</a>',
-                re.DOTALL | re.I,
-            )
-            titles = title_pat.findall(resp.text)
-            snippets = snip_pat.findall(resp.text)
-            hits = []
-            for idx, (raw_url, raw_title) in enumerate(titles[:max_results]):
-                actual_url = unquote(raw_url.split("uddg=")[-1].split("&")[0]) if "uddg=" in raw_url else raw_url
-                hits.append({
-                    "title": _strip_html(raw_title),
-                    "url": actual_url,
-                    "snippet": _strip_html(snippets[idx]) if idx < len(snippets) else "",
-                    "date": "Recent",
-                })
-            if hits:
-                return hits, notes
-    except Exception as exc:
-        notes.append(f"HTTP fallback notice: {type(exc).__name__}")
-
-    return [], notes
-
-
 def _search_public_linkedin(
     query: str,
     location: str = "",
@@ -349,7 +290,7 @@ def _search_public_linkedin(
     notes: List[str] = []
 
     for site_filter in ("site:linkedin.com/jobs/view", "site:linkedin.com/jobs"):
-        found, search_notes = _public_web_search(f"{site_filter} {phrase}", max_results=limit)
+        found, search_notes = _run_web_search(f"{site_filter} {phrase}", max_results=limit)
         notes.extend(search_notes)
         linkedin_hits = [a for a in found if "linkedin.com/jobs" in (a.get("url") or "").lower()]
         if linkedin_hits:
@@ -504,3 +445,6 @@ def format_jobs_markdown(query: str, result: Dict[str, Any]) -> str:
         + "\n\n### Verified Resource Links:\n"
         + "\n".join(links)
     )
+
+
+
