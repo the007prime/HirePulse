@@ -146,3 +146,56 @@ def test_revision_is_checked_before_publishing(runtime, monkeypatch):
                                    {"configurable": {"validated_scope": "career"}})
     assert [m.content for m in state["messages"]] == ["List my projects", "Revised answer"]
     writer.invoke.assert_called_once()
+
+
+def test_listing_search_requires_page_evidence(runtime, monkeypatch):
+    tool = runtime.web_tools
+    titles = ["Senior Backend Developer", "Backend Engineer", "Sales Engineer",
+              "Backend Engineer Manager", "Backend Engineer", "Backend Engineer"]
+    urls = [f"https://careers.example/jobs/{i}" for i in range(8)]
+    hits = [{"url": url, "snippet": "Backend Engineer job opening"} for url in urls]
+    search = Mock(return_value=(hits, []))
+    monkeypatch.setattr(tool, "_run_web_search", search)
+
+    def fetch(url):
+        i = urls.index(url)
+        if i == 6:
+            return url, "<h1>Backend Engineer jobs near you</h1>"
+        if i == 7:
+            raise OSError("offline")
+        posting = {"@type": "JobPosting", "title": titles[i],
+                   "hiringOrganization": {"name": "Example"}}
+        if i == 4:
+            posting["validThrough"] = "2020-01-01"
+        payload = json.dumps({"@graph": [posting]})
+        final = urls[1] + "?utm_source=ref" if i == 5 else url
+        return final, f'<script type="application/ld+json">{payload}</script>'
+
+    monkeypatch.setattr(tool, "fetch_public_page", fetch)
+    data = json.loads(tool.search_job_listings.invoke({"roles": ["Backend Engineer"], "location": "India"}))
+    assert [(x["url"], x["match"]) for x in data["listings"]] == [(urls[1], "exact"), (urls[0], "related")]
+    assert "India" in search.call_args.args[0]
+    assert search.call_args.kwargs["prefer_news"] is False
+
+
+def test_listing_search_multiple_roles_and_no_results(runtime, monkeypatch):
+    tool = runtime.web_tools
+    search = Mock(return_value=([], ["offline"]))
+    monkeypatch.setattr(tool, "_run_web_search", search)
+    data = json.loads(tool.search_job_listings.invoke({"roles": ["Civil Engineer", "Architect"]}))
+    assert search.call_count == 2
+    assert data["listings"] == []
+    assert "unavailable" in data["status"]
+
+
+def test_search_fallback_reads_each_result_card(runtime, monkeypatch):
+    from unittest.mock import MagicMock
+    client = MagicMock()
+    client.__enter__.return_value.post.return_value = SimpleNamespace(status_code=200, text="""
+        <div class="result"><h2><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fjob%3Fid%3D1">Engineer</a></h2>
+        <a class="result__snippet">Opening in India</a></div>
+        <div class="result"><a class="result__a" href="https://example.org/other">Other</a></div>""")
+    monkeypatch.setattr(runtime.web_tools.httpx, "Client", lambda **kwargs: client)
+    results = runtime.web_tools._search_httpx_fallback("engineer", max_results=1)
+    assert [(r["url"], r["title"], r["snippet"]) for r in results] == [
+        ("https://example.org/job?id=1", "Engineer", "Opening in India")]

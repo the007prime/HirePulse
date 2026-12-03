@@ -1,16 +1,19 @@
+import json
 import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
+from bs4 import BeautifulSoup
 from langchain_core.tools import tool
 
 from app.agent.tools.scraper import (
-    clean_html_text as _clean_html_text,
+    fetch_public_page,
     scrape_url,
     scrape_urls,
 )
+from app.agent.tools.job_listings import find_listings
 from app.config import GITHUB_READ_TOKEN, SCRAPE_MAX_CHARS, SCRAPE_MAX_PAGES
 
 
@@ -66,58 +69,27 @@ def _search_httpx_fallback(query: str, max_results: int = 5) -> List[Dict[str, s
         if resp.status_code != 200:
             return parsed
 
-        content = resp.text
-        # Extract results matching result__body
-        # Regex to capture link, title, and snippet in DDG HTML
-        pattern = re.compile(
-            r'<a[^>]*class="[^"]*result__url[^"]*"[^>]*href="(?P<url>[^"]+)"[^>]*>.*?'
-            r'<a[^>]*class="[^"]*result__title[^"]*"[^>]*>(?P<title>.*?)</a>.*?'
-            r'<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(?P<snippet>.*?)</a>',
-            re.DOTALL | re.IGNORECASE,
-        )
-
-        matches = list(pattern.finditer(content))
-        if not matches:
-            # Broader pattern if specific class nesting changes
-            link_pattern = re.compile(
-                r'<a\s+class="result__snippet"[^>]*href="(?P<url>[^"]+)".*?>(?P<snippet>.*?)</a>',
-                re.DOTALL | re.IGNORECASE,
-            )
-            title_pattern = re.compile(
-                r'<h2\s+class="result__title"[^>]*>\s*<a[^>]*href="(?P<url>[^"]+)"[^>]*>(?P<title>.*?)</a>',
-                re.DOTALL | re.IGNORECASE,
-            )
-            titles = title_pattern.findall(content)
-            snippets = link_pattern.findall(content)
-            for idx, (t_url, t_text) in enumerate(titles[:max_results]):
-                actual_url = t_url
-                if "uddg=" in actual_url:
-                    actual_url = unquote(actual_url.split("uddg=")[-1].split("&")[0])
-                snip_text = snippets[idx][1] if idx < len(snippets) else ""
-                parsed.append({
-                    "title": _clean_html_text(t_text),
-                    "url": actual_url,
-                    "snippet": _clean_html_text(snip_text),
-                    "date": "Recent",
-                    "source": "Web Search",
-                })
-            return parsed
-
-        for m in matches[:max_results]:
-            raw_url = m.group("url")
-            # DuckDuckGo HTML often redirects through /l/?uddg=<encoded_url>
-            if "uddg=" in raw_url:
-                actual_url = unquote(raw_url.split("uddg=")[-1].split("&")[0])
-            else:
-                actual_url = raw_url
-
+        soup = BeautifulSoup(resp.text, "html.parser")
+        for card in soup.select(".result"):
+            anchor = card.select_one("a.result__a[href]")
+            if not anchor:
+                continue
+            target = urljoin(url, anchor["href"])
+            parts = urlsplit(target)
+            if parts.hostname in {"duckduckgo.com", "html.duckduckgo.com"}:
+                target = parse_qs(parts.query).get("uddg", [""])[0]
+            if urlsplit(target).scheme not in {"http", "https"}:
+                continue
+            snippet = card.select_one(".result__snippet")
             parsed.append({
-                "title": _clean_html_text(m.group("title")),
-                "url": actual_url,
-                "snippet": _clean_html_text(m.group("snippet")),
+                "title": anchor.get_text(" ", strip=True),
+                "url": target,
+                "snippet": snippet.get_text(" ", strip=True) if snippet else "",
                 "date": "Recent",
                 "source": "Web Search",
             })
+            if len(parsed) == max_results:
+                break
 
     return parsed
 
@@ -168,6 +140,15 @@ def _run_web_search(query: str, max_results: int = 5, prefer_news: bool = True) 
             error_notes.append(f"HTTP search fallback notice: {e}")
 
     return articles, error_notes
+
+
+@tool
+def search_job_listings(roles: List[str], location: str = "") -> str:
+    """Find vacancies for one to four user-requested job titles, including close title aliases.
+    Pass titles separately. Optional location narrows discovery only.
+    Returns title-verified individual postings and their source URLs.
+    """
+    return json.dumps(find_listings(roles, location, _run_web_search, fetch_public_page), ensure_ascii=False)
 
 
 @tool

@@ -30,6 +30,10 @@ MEMORY_GUIDELINES = (
 
 WEB_SURFING_GUIDELINES = (
     "\n- Web Surfing, Scraping, Latest News & Resource Links Guidelines:"
+    "\n- For requests to find job openings, call search_job_listings with only the requested roles and location. "
+    "Ask for a role if none is specified or inferable from the conversation. Present only postings returned "
+    "by that tool, distinguish exact and related titles, and say when no match could be verified. "
+    "Location is a search hint. Do not claim location eligibility without evidence."
     "\n  1. When the user asks about latest news, current industry trends, recent hiring/layoff developments, "
     "or breaking tech updates, call `search_latest_news` for fast headline & snippet results."
     "\n  2. When the user asks for detailed web content (e.g., full job requirements, interview processes, "

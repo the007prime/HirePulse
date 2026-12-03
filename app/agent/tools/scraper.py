@@ -266,40 +266,45 @@ def focus_and_truncate(
     return joined, True
 
 
+def fetch_public_page(url: str, timeout: float = SCRAPE_TIMEOUT_SECONDS) -> Tuple[str, str]:
+    """Return the final URL and bounded page body after validating every hop."""
+    current = url
+    with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False,
+                      headers=DEFAULT_HEADERS, limits=httpx.Limits(max_keepalive_connections=0)) as client:
+        for hop in range(6):
+            target, ip = _destination(current)
+            # Connect to the vetted address. Preserve the origin for HTTP Host and TLS validation.
+            with client.stream("GET", target.copy_with(host=ip),
+                               headers={"Host": target.netloc.decode("ascii")},
+                               extensions={"sni_hostname": target.host}) as resp:
+                if resp.is_redirect:
+                    location = resp.headers.get("location")
+                    if not location or hop == 5:
+                        raise UnsafeDestination("Invalid or excessive redirects.")
+                    current = urljoin(str(target), location)
+                    continue
+                resp.raise_for_status()
+                mime = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+                if mime and mime not in TEXT_CONTENT_TYPES:
+                    raise ValueError("Unsupported web content type.")
+                data = bytearray()
+                for chunk in resp.iter_bytes(chunk_size=16384):
+                    if len(data) + len(chunk) > MAX_RAW_HTML_BYTES:
+                        raise UnsafeDestination("Web page exceeds the download limit.")
+                    data.extend(chunk)
+                return str(target), data.decode(resp.encoding or "utf-8", errors="replace")
+    raise UnsafeDestination("Invalid or excessive redirects.")
+
+
 def _fetch_tier1_httpx(url: str, timeout: float = SCRAPE_TIMEOUT_SECONDS) -> Tuple[ScrapeResult, bool]:
     """Tier 1: Fast local HTTP fetch + Trafilatura/BS4 extraction.
 
     Returns (ScrapeResult, should_try_tier2).
     """
     try:
-        current = url
-        with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False,
-                          headers=DEFAULT_HEADERS, limits=httpx.Limits(max_keepalive_connections=0)) as client:
-            for hop in range(6):
-                target, ip = _destination(current)
-                # Connect to the vetted address. Preserve the origin for HTTP Host and TLS validation.
-                with client.stream("GET", target.copy_with(host=ip),
-                                   headers={"Host": target.netloc.decode("ascii")},
-                                   extensions={"sni_hostname": target.host}) as resp:
-                    if resp.is_redirect:
-                        location = resp.headers.get("location")
-                        if not location or hop == 5:
-                            raise UnsafeDestination("Invalid or excessive redirects.")
-                        current = urljoin(str(target), location)
-                        continue
-                    resp.raise_for_status()
-                    mime = resp.headers.get("content-type", "").split(";")[0].strip().lower()
-                    if mime and mime not in TEXT_CONTENT_TYPES:
-                        return ScrapeResult(url=url, error="Unsupported web content type."), False
-                    data = bytearray()
-                    for chunk in resp.iter_bytes(chunk_size=16384):
-                        if len(data) + len(chunk) > MAX_RAW_HTML_BYTES:
-                            raise UnsafeDestination("Web page exceeds the download limit.")
-                        data.extend(chunk)
-                    body = data.decode(resp.encoding or "utf-8", errors="replace")
-                    break
+        _, body = fetch_public_page(url, timeout)
         title, text = extract_clean_content(body)
-        needs_t2 = _needs_js_fallback(text, status_code=getattr(resp, "status_code", 200))
+        needs_t2 = _needs_js_fallback(text)
         return ScrapeResult(url=url, title=title, content=text, method="tier1_httpx"), needs_t2
 
     except (ValueError, httpx.InvalidURL, OSError) as exc:
