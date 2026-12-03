@@ -10,11 +10,12 @@ from langchain_core.tools import tool
 
 from app.agent.tools.scraper import (
     fetch_public_page,
+    render_job_page,
     scrape_url,
     scrape_urls,
 )
 from app.agent.tools.job_listings import find_listings
-from app.config import GITHUB_READ_TOKEN, SCRAPE_MAX_CHARS, SCRAPE_MAX_PAGES
+from app.config import FIRECRAWL_API_KEY, GITHUB_READ_TOKEN, SCRAPE_MAX_CHARS, SCRAPE_MAX_PAGES
 
 
 def _search_duckduckgo_pkg(query: str, max_results: int = 5, prefer_news: bool = True) -> List[Dict[str, str]]:
@@ -149,7 +150,8 @@ def search_job_listings(roles: List[str], location: str = "") -> str:
     Returns posting links, role matches and publisher-supported or unconfirmed location eligibility.
     """
     boards = [token.strip() for token in os.getenv("GREENHOUSE_BOARD_TOKENS", "").split(",") if token.strip()]
-    return json.dumps(find_listings(roles, location, _run_web_search, fetch_public_page, boards), ensure_ascii=False)
+    render = render_job_page if FIRECRAWL_API_KEY else None
+    return json.dumps(find_listings(roles, location, _run_web_search, fetch_public_page, boards, render), ensure_ascii=False)
 
 
 @tool

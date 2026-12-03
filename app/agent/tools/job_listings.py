@@ -148,14 +148,17 @@ def location_names(value):
     return value if isinstance(value, str) else ""
 
 
-def listing_from_page(url, html, roles, now, location=""):
+def page_postings(soup):
     jobs = []
-    soup = BeautifulSoup(html, "html.parser")
     for script in soup.find_all("script", type="application/ld+json"):
         try:
             jobs.extend(postings(json.loads(script.get_text())))
         except (ValueError, RecursionError):
             continue
+    return jobs
+
+
+def listing_from_records(url, jobs, roles, now, location):
     if len(jobs) != 1:
         return None
     job = jobs[0]
@@ -171,6 +174,40 @@ def listing_from_page(url, html, roles, now, location=""):
                         roles, location, evidence, BeautifulSoup(str(job.get("description", "")), "html.parser").get_text(" "))
 
 
+def individual_posting_url(url):
+    parts = urlsplit(url)
+    path = parts.path.rstrip("/")
+    if path.rsplit("/", 1)[-1].lower() in {"search", "all", "list", "openings"}:
+        return False
+    if parts.hostname in {"jobs.lever.co", "jobs.eu.lever.co", "jobs.ashbyhq.com"}:
+        return bool(re.fullmatch(r"/[^/]+/[a-f0-9-]{32,36}", path, re.I))
+    return bool(re.search(r"/(?:jobs?|careers?|positions?|postings?|vacancies)/[^/]+", path, re.I))
+
+
+def rendered_listing(url, html, roles, now, location):
+    soup = BeautifulSoup(html, "html.parser")
+    jobs = page_postings(soup)
+    if jobs:
+        return listing_from_records(url, jobs, roles, now, location)
+    # For pages without JSON-LD, require a single job heading and an application action.
+    headings = soup.find_all("h1")
+    if len(headings) != 1:
+        return None
+    for elem in soup(["script", "style", "nav", "footer"]):
+        elem.decompose()
+    body = soup.get_text(" ", strip=True)
+    if re.search(r"no longer (?:accepting|available)|position (?:has been|is) filled|posting (?:has )?expired", body, re.I):
+        return None
+    if not any(re.fullmatch(r"apply(?: now| here| for this (?:job|role|position))?", el.get_text(" ", strip=True), re.I)
+               for el in soup.select("a[href], button:not([disabled])")):
+        return None
+    employer = soup.select_one('[itemprop="hiringOrganization"], meta[property="og:site_name"]')
+    place = soup.select_one('[itemprop="jobLocation"]')
+    return make_listing(url, headings[0].get_text(" ", strip=True),
+                        (employer.get("content") or employer.get_text(" ", strip=True)) if employer else None,
+                        roles, location, place.get_text(" ", strip=True) if place else "", body)
+
+
 def greenhouse_board(url):
     parts = urlsplit(url)
     if parts.hostname in {"boards.greenhouse.io", "job-boards.greenhouse.io"}:
@@ -180,7 +217,7 @@ def greenhouse_board(url):
     return None
 
 
-def find_listings(roles, location, search, fetch, board_tokens=()):
+def find_listings(roles, location, search, fetch, board_tokens=(), render=None):
     roles = list(dict.fromkeys(r.strip() for r in roles if r.strip()))
     if not 1 <= len(roles) <= 4 or any(len(role) > 90 for role in roles) or len(location) > 100:
         return {"status": "Specify one to four concise job titles and an optional location.", "listings": []}
@@ -191,6 +228,7 @@ def find_listings(roles, location, search, fetch, board_tokens=()):
     visited = set()
     unique = {}
     failed = set()
+    rendered = set()
 
     def read(url):
         try:
@@ -239,7 +277,15 @@ def find_listings(roles, location, search, fetch, board_tokens=()):
                     if not body:
                         continue
                     if urlsplit(source).hostname != "boards-api.greenhouse.io":
-                        record(listing_from_page(final_url, body, roles, now, location))
+                        jobs = page_postings(BeautifulSoup(body, "html.parser"))
+                        if jobs:
+                            record(listing_from_records(final_url, jobs, roles, now, location))
+                        elif (render and final_url not in rendered and len(rendered) < 3
+                              and time.monotonic() + 1 < deadline and individual_posting_url(final_url)):
+                            rendered.add(final_url)
+                            rendered_url, html = render(final_url, deadline - time.monotonic())
+                            if html:
+                                record(rendered_listing(rendered_url, html, roles, now, location))
                         continue
                     try:
                         board = json.loads(body)

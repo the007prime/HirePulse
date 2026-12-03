@@ -391,6 +391,34 @@ def _fetch_tier2_jina(url: str, timeout: float = SCRAPE_TIMEOUT_SECONDS) -> Scra
         return ScrapeResult(url=url, method="tier2_jina", error=f"Jina Reader fallback failed: {exc}")
 
 
+def render_job_page(url: str, timeout: float) -> Tuple[str, str]:
+    """Render a public posting, retaining scripts and job metadata for local verification."""
+    valid, target = validate_public_url(url)
+    if not FIRECRAWL_API_KEY or not valid or timeout < 1:
+        return url, ""
+    timeout = min(timeout, 12)
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+            response = client.post("https://api.firecrawl.dev/v2/scrape",
+                                   headers={"Authorization": f"Bearer {FIRECRAWL_API_KEY}"},
+                                   json={"url": target, "formats": ["rawHtml"], "maxAge": 0,
+                                         "timeout": int(timeout * 1000)})
+            response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or not payload.get("success"):
+            return url, ""
+        data = payload.get("data") or {}
+        meta = data.get("metadata") or {}
+        final = meta.get("url") or target
+        html = data.get("rawHtml")
+        if (int(meta.get("statusCode", 200)) >= 400 or not validate_public_url(final)[0]
+                or not isinstance(html, str) or len(html.encode("utf-8")) > MAX_RAW_HTML_BYTES):
+            return url, ""
+        return final, html
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+        return url, ""
+
+
 def _fetch_tier2_firecrawl(url: str, timeout: float = SCRAPE_TIMEOUT_SECONDS) -> ScrapeResult:
     """Tier 2c: Firecrawl /v1/scrape fallback when Jina Reader fails or is rate-limited."""
     if not FIRECRAWL_API_KEY:

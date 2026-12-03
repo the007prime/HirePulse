@@ -269,3 +269,36 @@ def test_configured_board_survives_search_outage(runtime, monkeypatch):
     monkeypatch.setattr(tool, "fetch_public_page", fetch)
     data = json.loads(tool.search_job_listings.invoke({"roles": ["Civil Engineer"]}))
     assert [row["url"] for row in data["listings"]] == [item["absolute_url"]]
+
+
+def test_firecrawl_recovers_job_shell_but_never_overrides_expiry(runtime, monkeypatch):
+    tool = runtime.web_tools
+    urls = [f"https://careers.example/jobs/{i}" for i in range(5)]
+    hits = [{"url": url} for url in urls]
+    monkeypatch.setattr(tool, "_run_web_search", Mock(return_value=(hits, [])))
+    expired = '<script type="application/ld+json">{"@type":"JobPosting","title":"Backend Engineer","validThrough":"2000-01-01"}</script>'
+    monkeypatch.setattr(tool, "fetch_public_page", lambda u: (u, expired if u == urls[0] else "<main>Loading</main>"))
+    monkeypatch.setattr(tool, "FIRECRAWL_API_KEY", "offline-test")
+    html = '<h1>Backend Engineer</h1><a href="/apply">Apply now</a>'
+    rendered = Mock(side_effect=lambda u, timeout: (u, html if u == urls[1] else "<h1>Jobs</h1>"))
+    monkeypatch.setattr(tool, "render_job_page", rendered)
+    data = json.loads(tool.search_job_listings.invoke({"roles": ["Backend Engineer"], "location": "India"}))
+    assert [(x["url"], x["eligibility"]) for x in data["listings"]] == [(urls[1], "unconfirmed")]
+    assert [call.args[0] for call in rendered.call_args_list] == urls[1:4]
+
+
+def test_firecrawl_render_transport(runtime, monkeypatch):
+    import httpx
+    scraper = runtime.scraper
+    page = "https://careers.example/jobs/42"
+    from unittest.mock import MagicMock
+    client = MagicMock()
+    post = client.__enter__.return_value.post
+    post.return_value.json.return_value = {"success": True, "data": {"metadata": {"url": page}, "rawHtml": "<main>job</main>"}}
+    monkeypatch.setattr(scraper, "FIRECRAWL_API_KEY", "offline-test")
+    monkeypatch.setattr(scraper, "validate_public_url", lambda url: (True, url))
+    monkeypatch.setattr(scraper.httpx, "Client", lambda **kwargs: client)
+    assert scraper.render_job_page(page, 5) == (page, "<main>job</main>")
+    assert post.call_args.kwargs["json"]["formats"] == ["rawHtml"]
+    post.side_effect = httpx.ReadTimeout("timeout")
+    assert scraper.render_job_page(page, 5) == (page, "")
