@@ -250,6 +250,14 @@ def compact_listing_result(message):
     return message.model_copy(update={"content": content})
 
 
+from app.agent.tools.job_listings import extract_job_results_from_tool_content
+
+
+def expand_listing_payload(raw_content: str) -> Optional[dict]:
+    """Decode a search_job_listings ToolMessage (compacted or raw) into structured job_results."""
+    return extract_job_results_from_tool_content(raw_content)
+
+
 def draft_update(response, evidence):
     if response.tool_calls:
         return {"messages": [response.model_copy(update={"content": ""})], "draft": None}

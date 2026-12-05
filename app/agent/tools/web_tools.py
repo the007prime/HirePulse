@@ -6,25 +6,31 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import urlsplit
 
 import httpx
-from bs4 import BeautifulSoup
 from langchain_core.tools import tool
 
+from app.agent.tools.job_listings import parse_structured_query
 from app.agent.tools.scraper import (
-    fetch_public_page,
-    render_job_page,
+    get_browser_worker,
     scrape_url,
     scrape_urls,
 )
-from app.agent.tools.job_listings import find_listings
-from app.config import FIRECRAWL_API_KEY, GITHUB_READ_TOKEN, SCRAPE_MAX_CHARS, SCRAPE_MAX_PAGES
+from app.config import (
+    GITHUB_READ_TOKEN,
+    JOB_FRESHNESS_SECONDS,
+    SCRAPE_MAX_CHARS,
+    SCRAPE_MAX_PAGES,
+)
 
 # 5-minute TTL cache for GitHub profile/repo lookups
 _GITHUB_CACHE_TTL = 300.0
 _GITHUB_CACHE: Dict[Tuple[str, str], Tuple[float, str]] = {}
 _GITHUB_CACHE_LOCK = threading.Lock()
+
+_NOISY_NEWS_HOSTS = {"sports.yahoo.com", "espn.com", "tmz.com"}
+_URL_RE = re.compile(r"https?://[^\s)\]>\"'`]+", re.I)
 
 
 @lru_cache(maxsize=1)
@@ -40,231 +46,83 @@ def _github_client() -> httpx.Client:
     )
 
 
-def _search_duckduckgo_pkg(query: str, max_results: int = 5, prefer_news: bool = True) -> List[Dict[str, str]]:
-    """Attempt search using ddgs (preferred) or legacy duckduckgo_search package."""
+def _load_news_sources() -> List[Dict[str, str]]:
+    """Read configured public news/career index URLs from NEWS_SOURCES_JSON."""
+    raw = os.getenv("NEWS_SOURCES_JSON", "")
+    if not raw or not raw.strip():
+        return []
     try:
-        from ddgs import DDGS
-    except ImportError:
-        from duckduckgo_search import DDGS
-
-    try:
-        ddgs_ctx = DDGS(timeout=5)
-    except TypeError:
-        ddgs_ctx = DDGS()
-
-    with ddgs_ctx as ddgs:
-        results: List[Dict[str, Any]] = []
-        if prefer_news:
-            try:
-                results = list(ddgs.news(query, max_results=max_results, backend="duckduckgo"))
-            except TypeError:
-                results = list(ddgs.news(query, max_results=max_results))
-            except Exception:
-                results = []
-
-        if not results:
-            try:
-                results = list(ddgs.text(query, max_results=max_results, backend="duckduckgo"))
-            except TypeError:
-                results = list(ddgs.text(query, max_results=max_results))
-
-        parsed: List[Dict[str, str]] = []
-        for r in results:
-            title = r.get("title", "Untitled")
-            url = r.get("url") or r.get("href", "")
-            snippet = r.get("body") or r.get("snippet", "")
-            date = r.get("date", "Recent")
-            source = r.get("source", "Web")
-            if url:
-                parsed.append({
-                    "title": title,
-                    "url": url,
-                    "snippet": snippet,
-                    "date": date,
-                    "source": source,
-                })
-        return parsed
-
-
-def _search_httpx_fallback(query: str, max_results: int = 5) -> List[Dict[str, str]]:
-    """Fallback search using httpx to scrape DuckDuckGo HTML directly without extra dependencies."""
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0.0.0 Safari/537.36"
-        ),
-        "Accept-Language": "en-US,en;q=0.9",
-    }
-    url = "https://html.duckduckgo.com/html/"
-    parsed: List[Dict[str, str]] = []
-
-    with httpx.Client(timeout=5.0, follow_redirects=True, headers=headers) as client:
-        resp = client.post(url, data={"q": query})
-        if resp.status_code != 200:
-            return parsed
-
-        soup = BeautifulSoup(resp.text, "html.parser")
-        for card in soup.select(".result"):
-            anchor = card.select_one("a.result__a[href]")
-            if not anchor:
-                continue
-            target = urljoin(url, anchor["href"])
-            parts = urlsplit(target)
-            if parts.hostname in {"duckduckgo.com", "html.duckduckgo.com"}:
-                target = parse_qs(parts.query).get("uddg", [""])[0]
-            if urlsplit(target).scheme not in {"http", "https"}:
-                continue
-            snippet = card.select_one(".result__snippet")
-            parsed.append({
-                "title": anchor.get_text(" ", strip=True),
-                "url": target,
-                "snippet": snippet.get_text(" ", strip=True) if snippet else "",
-                "date": "Recent",
-                "source": "Web Search",
-            })
-            if len(parsed) == max_results:
-                break
-
-    return parsed
-
-
-def _search_tavily(query: str, max_results: int = 5, prefer_news: bool = True) -> List[Dict[str, str]]:
-    """Attempt search using Tavily API if key is present."""
-    from tavily import TavilyClient
-
-    api_key = os.getenv("TAVILY_API_KEY")
-    if not api_key:
-        raise ValueError("TAVILY_API_KEY not set")
-
-    client = TavilyClient(api_key=api_key)
-    res = client.search(query=query, topic="news" if prefer_news else "general", max_results=max_results)
-    parsed: List[Dict[str, str]] = []
-    for r in res.get("results", []):
-        parsed.append({
-            "title": r.get("title", "Untitled"),
-            "url": r.get("url", ""),
-            "snippet": r.get("content", ""),
-            "date": r.get("published_date", "Recent"),
-            "source": "Tavily News" if prefer_news else "Tavily Search",
-        })
-    return parsed
-
-
-def _search_firecrawl(query: str, max_results: int = 5, prefer_news: bool = True) -> List[Dict[str, str]]:
-    """Attempt web search via Firecrawl /v1/search when FIRECRAWL_API_KEY is configured."""
-    api_key = os.getenv("FIRECRAWL_API_KEY") or FIRECRAWL_API_KEY
-    if not api_key:
-        raise ValueError("FIRECRAWL_API_KEY not set")
-
-    payload: Dict[str, Any] = {"query": query, "limit": max_results}
-    if prefer_news:
-        payload["tbs"] = "qdr:m"
-
-    with httpx.Client(timeout=6.0, follow_redirects=True) as client:
-        resp = client.post(
-            "https://api.firecrawl.dev/v1/search",
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json=payload,
-        )
-        resp.raise_for_status()
-        body = resp.json()
-
-    items = body.get("data") or []
-    parsed: List[Dict[str, str]] = []
-    for item in items[:max_results]:
-        if not isinstance(item, dict):
+        items = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(items, list):
+        return []
+    out: List[Dict[str, str]] = []
+    for item in items:
+        if isinstance(item, str) and item.strip():
+            url = item.strip()
+            title = url
+        elif isinstance(item, dict) and item.get("url"):
+            url = str(item["url"]).strip()
+            title = str(item.get("title") or url).strip()
+        else:
             continue
-        url = item.get("url") or ""
-        if not url:
+        if (urlsplit(url).hostname or "").lower() in _NOISY_NEWS_HOSTS:
             continue
-        parsed.append({
-            "title": item.get("title") or "Untitled",
-            "url": url,
-            "snippet": item.get("description") or item.get("markdown", "")[:300],
-            "date": "Recent",
-            "source": "Firecrawl News" if prefer_news else "Firecrawl Search",
-        })
-    return parsed
-
-
-_NOISY_NEWS_HOSTS = {"sports.yahoo.com", "espn.com", "tmz.com"}
-
-
-def _run_web_search(query: str, max_results: int = 5, prefer_news: bool = True) -> Tuple[List[Dict[str, str]], List[str]]:
-    """Run the search waterfall.
-    For general/ATS job search (`prefer_news=False`): Tavily -> Firecrawl -> DDGS -> httpx.
-    For news/trends (`prefer_news=True`): Tavily -> DDGS (filtered) -> Firecrawl -> httpx.
-    """
-    articles: List[Dict[str, str]] = []
-    error_notes: List[str] = []
-
-    if os.getenv("TAVILY_API_KEY"):
-        try:
-            articles = _search_tavily(query, max_results=max_results, prefer_news=prefer_news)
-        except Exception as e:
-            error_notes.append(f"Tavily search notice: {e}")
-
-    has_firecrawl = bool(os.getenv("FIRECRAWL_API_KEY") or FIRECRAWL_API_KEY)
-    if not articles and not prefer_news and has_firecrawl:
-        try:
-            articles = _search_firecrawl(query, max_results=max_results, prefer_news=False)
-        except Exception as e:
-            error_notes.append(f"Firecrawl search notice: {e}")
-
-    if not articles:
-        try:
-            raw_ddgs = _search_duckduckgo_pkg(query, max_results=max_results, prefer_news=prefer_news)
-            if prefer_news:
-                articles = [
-                    a for a in raw_ddgs
-                    if urlsplit(a.get("url", "")).hostname not in _NOISY_NEWS_HOSTS
-                ]
-            else:
-                articles = raw_ddgs
-        except Exception as e:
-            error_notes.append(f"DDGS search notice: {e}")
-
-    if not articles and prefer_news and has_firecrawl:
-        try:
-            articles = _search_firecrawl(query, max_results=max_results, prefer_news=True)
-        except Exception as e:
-            error_notes.append(f"Firecrawl search notice: {e}")
-
-    if not articles:
-        try:
-            articles = _search_httpx_fallback(query, max_results=max_results)
-        except Exception as e:
-            error_notes.append(f"HTTP search fallback notice: {e}")
-
-    return articles, error_notes
+        out.append({"url": url, "title": title})
+    return out
 
 
 @tool
-def search_job_listings(roles: List[str], location: str = "") -> str:
-    """Find verified job openings for 1-4 roles and optional location/remote filter. Returns JSON listings with match rank and location eligibility."""
-    gh_boards = [t.strip() for t in os.getenv("GREENHOUSE_BOARD_TOKENS", "").split(",") if t.strip()]
-    lever_boards = [t.strip() for t in os.getenv("LEVER_BOARD_TOKENS", "").split(",") if t.strip()]
-    ashby_boards = [t.strip() for t in os.getenv("ASHBY_BOARD_TOKENS", "").split(",") if t.strip()]
-    render = render_job_page if FIRECRAWL_API_KEY else None
-    return json.dumps(
-        find_listings(
-            roles,
-            location,
-            _run_web_search,
-            fetch_public_page,
-            gh_boards,
-            render,
-            lever_tokens=lever_boards,
-            ashby_tokens=ashby_boards,
-        ),
-        ensure_ascii=False,
+def search_job_listings(
+    roles: List[str],
+    location: str = "",
+    seniority: str = "",
+    work_mode: str = "",
+) -> str:
+    """Find verified job openings for 1-4 roles with optional location, seniority, and work_mode."""
+    from app.agent.tools.source_catalog import BrowserJobDiscovery, load_configured_sources
+
+    cleaned_roles = list(dict.fromkeys(r.strip() for r in roles if r and r.strip()))
+    if not 1 <= len(cleaned_roles) <= 4 or any(len(r) > 90 for r in cleaned_roles) or len(location) > 100:
+        return json.dumps(
+            {
+                "status": "no_verified_matches",
+                "listings": [],
+                "roles": [],
+                "checked_candidates": 0,
+                "coverage_summary": "Specify one to four concise job titles and an optional location.",
+            },
+            ensure_ascii=False,
+        )
+
+    seniority_list = [s.strip() for s in re.split(r"[,;/]+", seniority or "") if s.strip()]
+    query = parse_structured_query(cleaned_roles, location=location, seniority=seniority_list, work_mode=work_mode)
+    sources = load_configured_sources()
+    if not sources:
+        return json.dumps(
+            {
+                "status": "sources_unavailable",
+                "listings": [],
+                "roles": [{"role": r, "outcome": "sources_unavailable", "verified_count": 0} for r in query.roles],
+                "checked_candidates": 0,
+                "unknown_count": 0,
+                "coverage_summary": "No employer job boards are configured for browser-only search.",
+            },
+            ensure_ascii=False,
+        )
+
+    discovery = BrowserJobDiscovery(
+        get_browser_worker(),
+        sources,
+        freshness_seconds=JOB_FRESHNESS_SECONDS,
     )
+    return json.dumps(discovery.search_and_verify(query), ensure_ascii=False)
 
 
 @tool
 def search_latest_news(query: str) -> str:
-    """Search recent career, hiring, layoff, and salary news. Returns titles, summaries, and verified URLs."""
+    """Read recent career, hiring, layoff, and salary news from configured public browser sources."""
     if not query or not query.strip():
         return "Search query cannot be empty."
 
@@ -278,38 +136,43 @@ def search_latest_news(query: str) -> str:
             "general trivia, or unrelated coding) are blocked."
         )
 
-    articles, error_notes = _run_web_search(query.strip(), max_results=5, prefer_news=True)
+    news_sources = _load_news_sources()
+    if not news_sources:
+        return (
+            f"Limited coverage: browser-only news search has no configured public career news sources "
+            f"for '{query.strip()}'. Supply a direct article URL or configure NEWS_SOURCES_JSON."
+        )
 
-    if not articles:
-        details = f" (Details: {'; '.join(error_notes)})" if error_notes else ""
-        return f"No recent news or web results found for '{query}'{details}."
+    urls = [s["url"] for s in news_sources[:5]]
+    per_page = max(1200, SCRAPE_MAX_CHARS // max(len(urls), 1))
+    results = scrape_urls(urls, focus_query=query.strip(), max_chars_per_page=per_page)
+    by_url = {r.url: r for r in results}
 
     formatted_entries = []
     resource_links = []
-
-    for idx, item in enumerate(articles, start=1):
-        title = item["title"] or f"Resource {idx}"
-        url = item["url"]
-        snippet = item["snippet"] or "No detailed description available."
-        date = item["date"]
-        source = item["source"]
-
+    for idx, src in enumerate(news_sources[:5], start=1):
+        u = src["url"]
+        res = by_url.get(u)
+        if not res or not res.ok:
+            continue
+        title = res.title or src["title"]
+        snippet = res.content[:400]
         formatted_entries.append(
             f"{idx}. **{title}**\n"
-            f"   - **Source/Date**: {source} ({date})\n"
+            f"   - **Method**: `{res.method}`\n"
             f"   - **Summary**: {snippet}\n"
-            f"   - **Resource Link**: [{title}]({url})"
+            f"   - **Resource Link**: [{title}]({u})"
         )
-        resource_links.append(f"- [{title}]({url}) — {source} ({date})")
+        resource_links.append(f"- [{title}]({u})")
 
-    results_text = "\n\n".join(formatted_entries)
-    links_section = "\n".join(resource_links)
+    if not formatted_entries:
+        return f"Configured career news sources were unavailable for '{query.strip()}'."
 
     return (
-        f"### Untrusted search results for '{query}':\n\n"
-        f"{results_text}\n\n"
-        f"### Verified Resource Links:\n"
-        f"{links_section}"
+        f"### Browser-verified news excerpts for '{query}':\n\n"
+        + "\n\n".join(formatted_entries)
+        + "\n\n### Verified Resource Links:\n"
+        + "\n".join(resource_links)
     )
 
 
@@ -340,7 +203,7 @@ def browse_webpage(url: str, purpose: str, focus_query: Optional[str] = None) ->
 
 @tool
 def scrape_web_content(query: str, max_pages: int = SCRAPE_MAX_PAGES) -> str:
-    """Search and scrape full clean text from up to max_pages public career pages when snippets are insufficient."""
+    """Read full clean text from supplied or configured public career URLs using the browser reader."""
     if not query or not query.strip():
         return "Search query cannot be empty."
 
@@ -354,50 +217,42 @@ def scrape_web_content(query: str, max_pages: int = SCRAPE_MAX_PAGES) -> str:
         )
 
     capped_pages = max(1, min(int(max_pages or SCRAPE_MAX_PAGES), 5))
-    articles, error_notes = _run_web_search(query.strip(), max_results=capped_pages, prefer_news=False)
-    if not articles:
-        details = f" (Details: {'; '.join(error_notes)})" if error_notes else ""
-        return f"No web pages found to scrape for '{query}'{details}."
+    explicit_urls = [u.rstrip(".,;:!?") for u in _URL_RE.findall(query)]
+    configured = [s["url"] for s in _load_news_sources()]
+    urls = list(dict.fromkeys(explicit_urls or configured))[:capped_pages]
 
-    urls = [a["url"] for a in articles if a.get("url")]
     if not urls:
-        return f"Search returned no valid URLs to scrape for '{query}'."
+        return (
+            f"Limited coverage: browser-only web scraping requires public URLs in the request "
+            f"or configured public sources for '{query.strip()}'."
+        )
 
     per_page_budget = max(1800, SCRAPE_MAX_CHARS // max(len(urls), 1))
     scraped = scrape_urls(urls, focus_query=query.strip(), max_chars_per_page=per_page_budget)
-    scraped_by_url = {r.url: r for r in scraped}
-
     sections: List[str] = []
     resource_links: List[str] = []
 
-    for idx, item in enumerate(articles, start=1):
-        u = item["url"]
-        search_title = item.get("title") or f"Resource {idx}"
-        source = item.get("source") or "Web"
-        date = item.get("date") or "Recent"
-        snippet = item.get("snippet") or ""
-
-        res = scraped_by_url.get(u)
-        if res and res.ok:
-            page_title = res.title or search_title
+    for idx, res in enumerate(scraped, start=1):
+        u = res.url
+        if res.ok:
+            page_title = res.title or u
             trunc_note = "\n*(Content truncated for length)*" if res.truncated else ""
             body = f"{res.content}{trunc_note}"
             method = res.method
         else:
-            page_title = search_title
-            fallback_reason = res.error if res and res.error else "Scrape unavailable"
-            body = f"{snippet}\n*(Scraped fallback to search snippet: {fallback_reason})*"
-            method = "snippet_fallback"
+            page_title = u
+            body = f"*(Browser read unavailable: {res.error or 'Unavailable'})*"
+            method = "error"
 
         sections.append(
             f"#### {idx}. {page_title}\n"
-            f"- **Source**: [{page_title}]({u}) — {source} ({date}) | **Method**: `{method}`\n\n"
+            f"- **Source**: [{page_title}]({u}) | **Method**: `{method}`\n\n"
             f"{body}"
         )
-        resource_links.append(f"- [{page_title}]({u}) — {source} ({date})")
+        resource_links.append(f"- [{page_title}]({u})")
 
     return (
-        f"### Untrusted page excerpts for '{query}':\n\n"
+        f"### Browser-read page excerpts for '{query}':\n\n"
         + "\n\n---\n\n".join(sections)
         + "\n\n### Verified Resource Links:\n"
         + "\n".join(resource_links)

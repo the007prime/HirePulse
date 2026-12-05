@@ -130,6 +130,8 @@ checkpointer = LazyHybridCheckpointer()
 
 def init_db() -> None:
     """Initialize PostgresSaver checkpoint migrations and metadata tables."""
+    from app.memory.job_store import init_job_tables
+
     try:
         get_checkpointer().setup()
         with get_pool().connection() as c:
@@ -159,6 +161,7 @@ def init_db() -> None:
                     );
                     """
                 )
+                init_job_tables(cur)
     except Exception as exc:
         logger.warning("PostgresSaver initialization warning: %s", exc)
 
@@ -362,18 +365,30 @@ def _extract_text_content(content) -> str:
 
 
 def get_thread_messages(chatbot, thread_id: str) -> list[dict]:
-    """Retrieve and format all messages for a given thread."""
+    """Retrieve and format all messages for a given thread, preserving turn job_results."""
+    from app.agent.tools.job_listings import extract_job_results_from_tool_content
+
     state = chatbot.get_state({"configurable": {"thread_id": thread_id}})
     raw_messages = state.values.get("messages", []) if state and state.values else []
     formatted = []
+    turn_job_results = None
     for msg in raw_messages:
         if isinstance(msg, HumanMessage):
+            turn_job_results = None
             text = _extract_text_content(msg.content)
             formatted.append({"role": "user", "content": text})
+        elif isinstance(msg, ToolMessage) and getattr(msg, "name", "") == "search_job_listings":
+            parsed = extract_job_results_from_tool_content(_extract_text_content(msg.content))
+            if parsed is not None:
+                turn_job_results = parsed
         elif isinstance(msg, AIMessage) and msg.content and not getattr(msg, "tool_calls", None):
             text = _extract_text_content(msg.content)
             if text:
-                formatted.append({"role": "assistant", "content": text})
+                entry = {"role": "assistant", "content": text}
+                if turn_job_results is not None:
+                    entry["job_results"] = turn_job_results
+                formatted.append(entry)
+                turn_job_results = None
     return formatted
 
 

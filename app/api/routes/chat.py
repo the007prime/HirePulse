@@ -28,7 +28,7 @@ _DEFAULT_SYNC_CLASSIFIER = classify_turn
 _URL_EXTRACT_RE = re.compile(r"https?://[^\s)\]>\"'`]+")
 
 _TOOL_STATUS_MESSAGES = {
-    "search_job_listings": ("searching", "Searching Greenhouse, Lever & Ashby job boards..."),
+    "search_job_listings": ("searching", "Searching and verifying employer job boards..."),
     "search_latest_news": ("searching", "Searching latest career & industry news..."),
     "scrape_web_content": ("reading", "Reading web sources..."),
     "browse_webpage": ("reading", "Reading webpage content..."),
@@ -111,6 +111,28 @@ async def _iter_graph_events(incoming: HumanMessage, config: dict) -> AsyncItera
         stop_event.set()
 
 
+def _expand_job_results(raw_content: str) -> Optional[dict]:
+    if not isinstance(raw_content, str) or not raw_content.strip():
+        return None
+    try:
+        payload = json.loads(raw_content)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or "listings" not in payload:
+        return None
+    rows = payload.get("listings") or []
+    cols = payload.get("columns")
+    if isinstance(cols, list) and rows and isinstance(rows[0], list):
+        listings = [dict(zip(cols, row)) for row in rows if isinstance(row, list)]
+    else:
+        listings = [r for r in rows if isinstance(r, dict)]
+    out = {"status": payload.get("status", "ok"), "listings": listings}
+    for key in ("roles", "checked_candidates", "unknown_count", "coverage_summary"):
+        if key in payload:
+            out[key] = payload[key]
+    return out
+
+
 def _extract_urls(text: str) -> set[str]:
     urls: set[str] = set()
     for raw in _URL_EXTRACT_RE.findall(text or ""):
@@ -144,6 +166,7 @@ async def _stream_graph_turn(
     verified_urls: set[str] = set()
     verified_github_owners: set[str] = set()
     emitted_text_parts: list[str] = []
+    latest_job_results: Optional[dict] = None
 
     if "github.com/" in (incoming.content or "").lower():
         yield _sse({"type": "status", "stage": "reading", "message": "Analyzing GitHub profile & repositories..."})
@@ -185,12 +208,20 @@ async def _stream_graph_turn(
                         verified_urls.add(f"https://github.com/{target}")
                         verified_urls.add(f"https://github.com/{owner}")
 
-                # Collect verified URLs from ToolMessages
+                # Collect verified URLs & structured job cards from ToolMessages
                 tools_upd = chunk.get("tools")
                 if isinstance(tools_upd, dict):
                     for t_msg in tools_upd.get("messages") or []:
                         if isinstance(t_msg, ToolMessage):
-                            verified_urls.update(_extract_urls(_extract_chunk_text(t_msg)))
+                            raw_t = _extract_chunk_text(t_msg)
+                            verified_urls.update(_extract_urls(raw_t))
+                            if getattr(t_msg, "name", "") == "search_job_listings":
+                                parsed_jobs = _expand_job_results(raw_t)
+                                if parsed_jobs is not None:
+                                    latest_job_results = parsed_jobs
+                                    for card in parsed_jobs.get("listings") or []:
+                                        if isinstance(card, dict) and card.get("url"):
+                                            verified_urls.add(str(card["url"]))
 
                 # Emit tool-activity status events
                 chat_upd = chunk.get("Chatnode")
@@ -220,6 +251,9 @@ async def _stream_graph_turn(
                             yield _sse({"type": "token", "content": text})
     except asyncio.CancelledError:
         return
+
+    if latest_job_results is not None:
+        yield _sse({"type": "job_results", **latest_job_results})
 
     # Sprint D: Deterministic zero-TTFT post-stream citation allowlist check
     cited = _extract_urls("".join(emitted_text_parts))

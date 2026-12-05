@@ -178,52 +178,6 @@ def test_disallowed_external_tool_call_and_intent_tool_scoping(monkeypatch):
             sys.modules.pop(name, None)
 
 
-def test_find_listings_supports_lever_and_ashby_boards():
-    """Verify ATS-first discovery parses Lever and Ashby JSON APIs into verified listings."""
-    from app.agent.tools.job_listings import find_listings
-
-    lever_url = "https://api.lever.co/v0/postings/acme?mode=json"
-    ashby_url = "https://api.ashbyhq.com/posting-api/job-board/beta"
-    pages = {
-        lever_url: json.dumps([
-            {
-                "text": "Senior Backend Engineer",
-                "workplaceType": "remote",
-                "categories": {"location": "Remote, India"},
-                "descriptionPlain": "Python and Postgres.",
-                "hostedUrl": "https://jobs.lever.co/acme/11111111-1111-1111-1111-111111111111",
-            }
-        ]),
-        ashby_url: json.dumps({
-            "jobs": [
-                {
-                    "title": "AI/ML Engineer",
-                    "isRemote": True,
-                    "location": "Remote - India",
-                    "descriptionPlain": "Build RAG agents.",
-                    "jobUrl": "https://jobs.ashbyhq.com/beta/22222222-2222-2222-2222-222222222222",
-                }
-            ]
-        }),
-    }
-
-    res = find_listings(
-        roles=["Backend Engineer", "AI Engineer"],
-        location="remote India",
-        search=lambda q, max_results=8, prefer_news=False: ([], []),
-        fetch=lambda u: (u, pages.get(u, "")),
-        lever_tokens=("acme",),
-        ashby_tokens=("beta",),
-    )
-    assert res["status"] == "Matches found"
-    by_title = {item["title"]: item for item in res["listings"]}
-    assert by_title["Senior Backend Engineer"]["eligibility"] == "confirmed"
-    assert by_title["Senior Backend Engineer"]["match"] == "related"
-    assert by_title["Senior Backend Engineer"]["snippet"] == "Python and Postgres."
-    assert by_title["AI/ML Engineer"]["eligibility"] == "confirmed"
-    assert by_title["AI/ML Engineer"]["requested_role"] == "AI Engineer"
-
-
 def test_job_search_intent_variants_and_noisy_news_filtering(monkeypatch):
     """Verify natural job phrasings route to job_search and noisy news domains are filtered."""
     from app.agent.guardrails import classify_intent
@@ -241,16 +195,12 @@ def test_job_search_intent_variants_and_noisy_news_filtering(monkeypatch):
     assert classify_intent("What are the latest AI engineering hiring trends and salaries in 2026?") == "web_research"
     assert classify_intent("What roles and experience do you remember about me?") == "memory_update"
 
-    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
-    monkeypatch.setattr(web_tools, "FIRECRAWL_API_KEY", None)
-    monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
-    monkeypatch.setattr(
-        web_tools,
-        "_search_duckduckgo_pkg",
-        lambda q, max_results=5, prefer_news=True: [
-            {"title": "Sports", "url": "https://sports.yahoo.com/articles/x", "snippet": "", "date": "Recent", "source": "Web"},
-            {"title": "Hiring", "url": "https://techcrunch.com/ai-hiring", "snippet": "AI hiring rises", "date": "Recent", "source": "Web"},
-        ],
+    monkeypatch.setenv(
+        "NEWS_SOURCES_JSON",
+        json.dumps([
+            {"url": "https://sports.yahoo.com/articles/x", "title": "Sports"},
+            {"url": "https://techcrunch.com/ai-hiring", "title": "Hiring"},
+        ]),
     )
-    articles, _ = web_tools._run_web_search("AI hiring trends", max_results=5, prefer_news=True)
-    assert [a["url"] for a in articles] == ["https://techcrunch.com/ai-hiring"]
+    sources = web_tools._load_news_sources()
+    assert [s["url"] for s in sources] == ["https://techcrunch.com/ai-hiring"]

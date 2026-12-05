@@ -178,56 +178,109 @@ def test_revision_is_checked_before_publishing(runtime, monkeypatch):
 
 
 def test_listing_search_requires_page_evidence(runtime, monkeypatch):
-    tool = runtime.web_tools
-    titles = ["Senior Backend Developer", "Backend Engineer", "Sales Engineer",
-              "Backend Engineer Manager", "Backend Engineer", "Backend Engineer"]
-    urls = [f"https://careers.example/jobs/{i}" for i in range(8)]
-    hits = [{"url": url, "snippet": "Backend Engineer job opening"} for url in urls]
-    search = Mock(return_value=(hits, []))
-    monkeypatch.setattr(tool, "_run_web_search", search)
+    from datetime import datetime, timezone
+    from app.agent.tools.job_listings import (
+        VacancyObservation,
+        build_verified_shortlist,
+        parse_structured_query,
+    )
 
-    def fetch(url):
-        i = urls.index(url)
-        if i == 6:
-            return url, "<h1>Backend Engineer jobs near you</h1>"
-        if i == 7:
-            raise OSError("offline")
-        posting = {"@type": "JobPosting", "title": titles[i],
-                   "hiringOrganization": {"name": "Example"}}
-        if i == 4:
-            posting["validThrough"] = "2020-01-01"
-        payload = json.dumps({"@graph": [posting]})
-        final = urls[1] + "?utm_source=ref" if i == 5 else url
-        return final, f'<script type="application/ld+json">{payload}</script>'
-
-    monkeypatch.setattr(tool, "fetch_public_page", fetch)
-    data = json.loads(tool.search_job_listings.invoke({"roles": ["Backend Engineer"], "location": "India"}))
-    assert [(x["url"], x["match"]) for x in data["listings"]] == [(urls[1], "exact"), (urls[0], "related")]
-    assert "India" in search.call_args.args[0]
-    assert search.call_args.kwargs["prefer_news"] is False
+    now = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+    query = parse_structured_query(["Backend Engineer"], location="India")
+    observations = [
+        # Related engineering match (Senior Backend Developer)
+        VacancyObservation(
+            source_id="ex",
+            original_url="https://careers.example/jobs/0",
+            final_detail_url="https://careers.example/jobs/0",
+            employer="Example",
+            title="Senior Backend Developer",
+            http_status=200,
+            retrieved_at=now.isoformat(),
+            apply_status="open",
+            apply_identity_evidence="Senior Backend Developer",
+            allowed_locations="India",
+        ),
+        # Exact match
+        VacancyObservation(
+            source_id="ex",
+            original_url="https://careers.example/jobs/1",
+            final_detail_url="https://careers.example/jobs/1",
+            employer="Example",
+            title="Backend Engineer",
+            http_status=200,
+            retrieved_at=now.isoformat(),
+            apply_status="open",
+            apply_identity_evidence="Backend Engineer",
+            allowed_locations="India",
+        ),
+        # Non-engineering disqualifiers must be excluded
+        VacancyObservation(
+            source_id="ex",
+            original_url="https://careers.example/jobs/2",
+            final_detail_url="https://careers.example/jobs/2",
+            employer="Example",
+            title="Sales Engineer",
+            http_status=200,
+            retrieved_at=now.isoformat(),
+            apply_status="open",
+            apply_identity_evidence="Sales Engineer",
+            allowed_locations="India",
+        ),
+        VacancyObservation(
+            source_id="ex",
+            original_url="https://careers.example/jobs/3",
+            final_detail_url="https://careers.example/jobs/3",
+            employer="Example",
+            title="Backend Engineer Manager",
+            http_status=200,
+            retrieved_at=now.isoformat(),
+            apply_status="open",
+            apply_identity_evidence="Backend Engineer Manager",
+            allowed_locations="India",
+        ),
+        # Expired posting excluded
+        VacancyObservation(
+            source_id="ex",
+            original_url="https://careers.example/jobs/4",
+            final_detail_url="https://careers.example/jobs/4",
+            employer="Example",
+            title="Backend Engineer",
+            http_status=200,
+            retrieved_at=now.isoformat(),
+            raw_expiry="2020-01-01",
+            apply_status="open",
+            apply_identity_evidence="Backend Engineer",
+            allowed_locations="India",
+        ),
+        # Duplicate URL with utm_source deduped against jobs/1
+        VacancyObservation(
+            source_id="ex",
+            original_url="https://careers.example/jobs/5?utm_source=ref",
+            final_detail_url="https://careers.example/jobs/1?utm_source=ref",
+            employer="Example",
+            title="Backend Engineer",
+            http_status=200,
+            retrieved_at=now.isoformat(),
+            apply_status="open",
+            apply_identity_evidence="Backend Engineer",
+            allowed_locations="India",
+        ),
+    ]
+    data = build_verified_shortlist(observations, query, now=now)
+    assert [(x["url"], x["match"]) for x in data["listings"]] == [
+        ("https://careers.example/jobs/1", "exact"),
+        ("https://careers.example/jobs/0", "related"),
+    ]
 
 
 def test_listing_search_multiple_roles_and_no_results(runtime, monkeypatch):
     tool = runtime.web_tools
-    search = Mock(return_value=([], ["offline"]))
-    monkeypatch.setattr(tool, "_run_web_search", search)
+    monkeypatch.delenv("JOB_SOURCES_JSON", raising=False)
     data = json.loads(tool.search_job_listings.invoke({"roles": ["Civil Engineer", "Architect"]}))
-    assert search.call_count == 2
     assert data["listings"] == []
-    assert "unavailable" in data["status"]
-
-
-def test_search_fallback_reads_each_result_card(runtime, monkeypatch):
-    from unittest.mock import MagicMock
-    client = MagicMock()
-    client.__enter__.return_value.post.return_value = SimpleNamespace(status_code=200, text="""
-        <div class="result"><h2><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fjob%3Fid%3D1">Engineer</a></h2>
-        <a class="result__snippet">Opening in India</a></div>
-        <div class="result"><a class="result__a" href="https://example.org/other">Other</a></div>""")
-    monkeypatch.setattr(runtime.web_tools.httpx, "Client", lambda **kwargs: client)
-    results = runtime.web_tools._search_httpx_fallback("engineer", max_results=1)
-    assert [(r["url"], r["title"], r["snippet"]) for r in results] == [
-        ("https://example.org/job?id=1", "Engineer", "Opening in India")]
+    assert data["status"] == "sources_unavailable"
+    assert [r["role"] for r in data["roles"]] == ["Civil Engineer", "Architect"]
 
 
 def test_compact_listing_evidence_roundtrips(runtime):
@@ -246,90 +299,71 @@ def test_compact_listing_evidence_roundtrips(runtime):
     assert compact.tool_call_id == result.tool_call_id
 
 
-def test_retry_discovers_board_and_verifies_details(runtime, monkeypatch):
-    tool = runtime.web_tools
-    board = "https://boards-api.greenhouse.io/v1/boards/acme/jobs"
-    search = Mock(side_effect=[
-        ([{"url": "https://example.org/article"}], []),
-        ([{"url": "https://job-boards.greenhouse.io/acme"},
-          {"url": "https://boards.greenhouse.io/acme/jobs/11"}], []),
-    ])
-    jobs = [{"id": i, "title": title, "location": {"name": place},
-             "absolute_url": f"https://example.org/jobs/{i}", "company_name": "Acme",
-             "content": "Build RAG pipelines."}
-            for i, title, place in [(11, "AI Engineer I, Retrieval", "Remote - India"),
-                                    (12, "Junior RAG Engineer", "Remote"),
-                                    (13, "Junior RAG Engineer", "Remote - US only"),
-                                    (14, "Senior RAG Engineer", "Remote - India")]]
-    pages = {"https://example.org/article": "<h1>Job search advice</h1>", board: json.dumps({"jobs": jobs})}
-    pages.update({f"{board}/{job['id']}": json.dumps(job) for job in jobs})
-    fetch = Mock(side_effect=lambda url: (url, pages[url]))
-    monkeypatch.setattr(tool, "_run_web_search", search)
-    monkeypatch.setattr(tool, "fetch_public_page", fetch)
-    result = json.loads(tool.search_job_listings.invoke({"roles": ["Junior RAG Engineer"], "location": "remote from India"}))
-    assert [(row["title"], row["eligibility"]) for row in result["listings"]] == [
-        ("AI Engineer I, Retrieval", "confirmed"), ("Junior RAG Engineer", "unconfirmed")]
-    fetched = [call.args[0] for call in fetch.call_args_list]
-    assert fetched.count(board) == 1 and f"{board}/14" not in fetched
-    assert search.call_count == 2
+def test_stop_after_five_eligible_matches(runtime):
+    from datetime import datetime, timezone
+    from app.agent.tools.job_listings import (
+        VacancyObservation,
+        build_verified_shortlist,
+        parse_structured_query,
+    )
+
+    now = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+    query = parse_structured_query(["Backend Engineer"], location="remote from India", work_mode="remote")
+    observations = [
+        VacancyObservation(
+            source_id="ex",
+            original_url=f"https://example.org/jobs/{i}",
+            final_detail_url=f"https://example.org/jobs/{i}",
+            title="Backend Engineer",
+            http_status=200,
+            retrieved_at=now.isoformat(),
+            apply_status="open",
+            apply_identity_evidence="Backend Engineer",
+            work_mode_text="Remote",
+            allowed_locations="India",
+        )
+        for i in range(8)
+    ]
+    result = build_verified_shortlist(observations, query, now=now, per_role_limit=5)
+    assert len(result["listings"]) == 5
 
 
-def test_stop_after_five_eligible_matches(runtime, monkeypatch):
-    tool = runtime.web_tools
-    urls = [f"https://example.org/jobs/{i}" for i in range(5)]
-    search = Mock(return_value=([{"url": url} for url in urls], []))
-    posting = {"@type": "JobPosting", "title": "Backend Engineer", "jobLocationType": "TELECOMMUTE",
-               "applicantLocationRequirements": {"name": "India"}}
-    html = '<script type="application/ld+json">' + json.dumps(posting) + '</script>'
-    monkeypatch.setattr(tool, "_run_web_search", search)
-    monkeypatch.setattr(tool, "fetch_public_page", lambda url: (url, html))
-    result = json.loads(tool.search_job_listings.invoke({"roles": ["Backend Engineer"], "location": "remote from India"}))
-    assert [row["url"] for row in result["listings"] if row["eligibility"] == "confirmed"] == urls
-    search.assert_called_once()
+def test_browser_recovers_js_shell_but_never_overrides_expiry(runtime, monkeypatch):
+    from datetime import datetime, timezone
+    from app.agent.tools.job_listings import (
+        VacancyObservation,
+        build_verified_shortlist,
+        parse_structured_query,
+    )
 
-
-def test_configured_board_survives_search_outage(runtime, monkeypatch):
-    tool = runtime.web_tools
-    monkeypatch.setenv("GREENHOUSE_BOARD_TOKENS", "acme")
-    monkeypatch.setattr(tool, "_run_web_search", Mock(return_value=([], ["unavailable"])))
-    item = {"title": "Civil Engineer", "id": 1, "absolute_url": "https://example.org/job/1"}
-
-    def fetch(url):
-        return url, json.dumps({"jobs": [item]} if url.endswith("/jobs") else item)
-
-    monkeypatch.setattr(tool, "fetch_public_page", fetch)
-    data = json.loads(tool.search_job_listings.invoke({"roles": ["Civil Engineer"]}))
-    assert [row["url"] for row in data["listings"]] == [item["absolute_url"]]
-
-
-def test_firecrawl_recovers_job_shell_but_never_overrides_expiry(runtime, monkeypatch):
-    tool = runtime.web_tools
-    urls = [f"https://careers.example/jobs/{i}" for i in range(5)]
-    hits = [{"url": url} for url in urls]
-    monkeypatch.setattr(tool, "_run_web_search", Mock(return_value=(hits, [])))
-    expired = '<script type="application/ld+json">{"@type":"JobPosting","title":"Backend Engineer","validThrough":"2000-01-01"}</script>'
-    monkeypatch.setattr(tool, "fetch_public_page", lambda u: (u, expired if u == urls[0] else "<main>Loading</main>"))
-    monkeypatch.setattr(tool, "FIRECRAWL_API_KEY", "offline-test")
-    html = '<h1>Backend Engineer</h1><a href="/apply">Apply now</a>'
-    rendered = Mock(side_effect=lambda u, timeout: (u, html if u == urls[1] else "<h1>Jobs</h1>"))
-    monkeypatch.setattr(tool, "render_job_page", rendered)
-    data = json.loads(tool.search_job_listings.invoke({"roles": ["Backend Engineer"], "location": "India"}))
-    assert [(x["url"], x["eligibility"]) for x in data["listings"]] == [(urls[1], "unconfirmed")]
-    assert [call.args[0] for call in rendered.call_args_list] == urls[1:4]
-
-
-def test_firecrawl_render_transport(runtime, monkeypatch):
-    import httpx
-    scraper = runtime.scraper
-    page = "https://careers.example/jobs/42"
-    from unittest.mock import MagicMock
-    client = MagicMock()
-    post = client.__enter__.return_value.post
-    post.return_value.json.return_value = {"success": True, "data": {"metadata": {"url": page}, "rawHtml": "<main>job</main>"}}
-    monkeypatch.setattr(scraper, "FIRECRAWL_API_KEY", "offline-test")
-    monkeypatch.setattr(scraper, "validate_public_url", lambda url: (True, url))
-    monkeypatch.setattr(scraper.httpx, "Client", lambda **kwargs: client)
-    assert scraper.render_job_page(page, 5) == (page, "<main>job</main>")
-    assert post.call_args.kwargs["json"]["formats"] == ["rawHtml"]
-    post.side_effect = httpx.ReadTimeout("timeout")
-    assert scraper.render_job_page(page, 5) == (page, "")
+    now = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+    query = parse_structured_query(["Backend Engineer"], location="India")
+    observations = [
+        VacancyObservation(
+            source_id="ex",
+            original_url="https://careers.example/jobs/0",
+            final_detail_url="https://careers.example/jobs/0",
+            title="Backend Engineer",
+            http_status=200,
+            retrieved_at=now.isoformat(),
+            raw_expiry="2000-01-01",
+            apply_status="open",
+            apply_identity_evidence="Backend Engineer",
+            allowed_locations="India",
+        ),
+        VacancyObservation(
+            source_id="ex",
+            original_url="https://careers.example/jobs/1",
+            final_detail_url="https://careers.example/jobs/1",
+            title="Backend Engineer",
+            http_status=200,
+            retrieved_at=now.isoformat(),
+            apply_status="open",
+            apply_identity_evidence="Backend Engineer",
+            allowed_locations="India",
+        ),
+    ]
+    data = build_verified_shortlist(observations, query, now=now)
+    assert [(x["url"], x["eligibility"]) for x in data["listings"]] == [
+        ("https://careers.example/jobs/1", "confirmed")
+    ]

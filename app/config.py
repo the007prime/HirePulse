@@ -73,15 +73,17 @@ OPENR_API = os.getenv("OPENR_API")
 GROQ_API = os.getenv("GROQ_API") or os.getenv("GROQ_API_KEY")
 GEMINI_API = os.getenv("GEMINI_API") or os.getenv("GOOGLE_API_KEY")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
-JINA_API_KEY = os.getenv("JINA_API_KEY")
-FIRECRAWL_API_KEY = os.getenv("FIRECRAWL_API_KEY")
 
-# Web Scraping Configuration
+# Browser Worker & Source Configuration
 SCRAPE_TIMEOUT_SECONDS = float(os.getenv("SCRAPE_TIMEOUT_SECONDS", "12.0"))
 SCRAPE_MAX_CHARS = int(os.getenv("SCRAPE_MAX_CHARS", "6000"))
 SCRAPE_MAX_PAGES = int(os.getenv("SCRAPE_MAX_PAGES", "3"))
 SCRAPE_MIN_CONTENT_CHARS = int(os.getenv("SCRAPE_MIN_CONTENT_CHARS", "250"))
+BROWSER_WORKER_MAX_QUEUE = int(os.getenv("BROWSER_WORKER_MAX_QUEUE", "16"))
+BROWSER_VERIFY_TIMEOUT_SECONDS = float(os.getenv("BROWSER_VERIFY_TIMEOUT_SECONDS", "12.0"))
+JOB_FRESHNESS_SECONDS = int(os.getenv("JOB_FRESHNESS_SECONDS", "900"))
+JOB_SOURCES_JSON = os.getenv("JOB_SOURCES_JSON", "")
+NEWS_SOURCES_JSON = os.getenv("NEWS_SOURCES_JSON", "")
 
 # Langfuse Configuration
 LANGFUSE_PUBLIC_KEY = os.getenv("LANGFUSE_PUBLIC_KEY")
@@ -161,8 +163,7 @@ CORS_ORIGINS = [
     "http://127.0.0.1:5173",
 ]
 
-# Scope routing, review policy & external readers
+# Scope routing, review policy & GitHub integration
 DECIDER_MODEL = os.getenv("DECIDER_MODEL") or "perplexity/pplx-decider-flash-v1.3:free"
 ENABLE_SYNC_OUTPUT_REVIEW = os.getenv("ENABLE_SYNC_OUTPUT_REVIEW", "false").lower() in {"true", "1", "yes"}
-ENABLE_JINA_FALLBACK = os.getenv("ENABLE_JINA_FALLBACK", "true").lower() in {"true", "1", "yes"}
 GITHUB_READ_TOKEN = os.getenv("GITHUB_READ_TOKEN")

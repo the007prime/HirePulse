@@ -162,7 +162,7 @@ export async function uploadDocuments(files, threadId = null) {
   return res.json();
 }
 
-async function consumeSseStream(res, { onMeta, onStatus, onToken, onCitations, onDone, onError }) {
+async function consumeSseStream(res, { onMeta, onStatus, onToken, onJobResults, onCitations, onDone, onError }) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -192,6 +192,7 @@ async function consumeSseStream(res, { onMeta, onStatus, onToken, onCitations, o
         if (evt.type === "meta" && onMeta) onMeta(evt);
         else if (evt.type === "status" && onStatus) onStatus(evt);
         else if (evt.type === "token" && onToken) onToken(evt.content);
+        else if (evt.type === "job_results" && onJobResults) onJobResults(evt);
         else if (evt.type === "citations" && onCitations) onCitations(evt);
         else if (evt.type === "done" && onDone) onDone(evt);
         else if (evt.type === "error" && onError) onError(evt.error);
@@ -206,6 +207,7 @@ export async function streamChat({
   onMeta,
   onStatus,
   onToken,
+  onJobResults,
   onCitations,
   onDone,
   onError,
@@ -223,7 +225,7 @@ export async function streamChat({
     throw new ApiError(detail, res.status);
   }
 
-  await consumeSseStream(res, { onMeta, onStatus, onToken, onCitations, onDone, onError });
+  await consumeSseStream(res, { onMeta, onStatus, onToken, onJobResults, onCitations, onDone, onError });
 }
 
 export async function streamRegenerate({
@@ -232,6 +234,7 @@ export async function streamRegenerate({
   onMeta,
   onStatus,
   onToken,
+  onJobResults,
   onCitations,
   onDone,
   onError,
@@ -249,5 +252,5 @@ export async function streamRegenerate({
     throw new ApiError(detail, res.status);
   }
 
-  await consumeSseStream(res, { onMeta, onStatus, onToken, onCitations, onDone, onError });
+  await consumeSseStream(res, { onMeta, onStatus, onToken, onJobResults, onCitations, onDone, onError });
 }

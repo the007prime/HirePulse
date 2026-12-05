@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.agent.tools.scraper import shutdown_browser_worker
 from app.api.routes import api_router
 from app.config import CORS_ORIGINS
 from app.memory.stm import close_pool, init_db
@@ -12,6 +13,7 @@ from app.memory.stm import close_pool, init_db
 async def lifespan(app: FastAPI):
     init_db()
     yield
+    shutdown_browser_worker()
     close_pool()
 
 

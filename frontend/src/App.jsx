@@ -221,6 +221,101 @@ const markdownComponents = {
   a: SourceLink,
 };
 
+function buildJobSafeMarkdownComponents(jobResults) {
+  if (!jobResults) return markdownComponents;
+  const allowedUrls = new Set(
+    (jobResults.listings || []).map((item) => item?.url).filter(Boolean)
+  );
+  return {
+    ...markdownComponents,
+    a: ({ href, children, ...props }) =>
+      href && allowedUrls.has(href) ? (
+        <SourceLink href={href} {...props}>{children}</SourceLink>
+      ) : (
+        <span className="unlinked-job-ref">{children}</span>
+      ),
+  };
+}
+
+function formatEvidenceText(evidence) {
+  if (!evidence) return "";
+  if (typeof evidence === "string") return evidence;
+  if (typeof evidence === "object") {
+    return Object.entries(evidence)
+      .filter(([, v]) => Boolean(v))
+      .map(([k, v]) => `${k}: ${v}`)
+      .join(" · ");
+  }
+  return "";
+}
+
+function JobResultsSection({ jobResults }) {
+  if (!jobResults) return null;
+  const listings = Array.isArray(jobResults.listings) ? jobResults.listings : [];
+  const roles = Array.isArray(jobResults.roles) ? jobResults.roles : [];
+  const status = String(jobResults.status || "");
+
+  let statusLabel = "Verified job matches";
+  if (status === "sources_unavailable") statusLabel = "Sources unavailable";
+  else if (status === "partial") statusLabel = "Partial coverage (some sources unavailable)";
+  else if (listings.length === 0) statusLabel = "No eligible matches among checked candidates";
+
+  return (
+    <div className="job-results-section">
+      <div className="job-results-header">
+        <span className="job-results-status">{statusLabel}</span>
+        {jobResults.coverage_summary && (
+          <span className="job-results-coverage">{jobResults.coverage_summary}</span>
+        )}
+      </div>
+
+      {roles.length > 0 && (
+        <div className="job-role-summaries">
+          {roles.map((r) => (
+            <span key={r.role} className="job-role-pill">
+              {r.role}: {r.verified_count ?? 0} ({r.outcome})
+            </span>
+          ))}
+        </div>
+      )}
+
+      {listings.length > 0 && (
+        <div className="job-cards-grid">
+          {listings.map((card, i) => {
+            const evText = formatEvidenceText(card.evidence);
+            return (
+              <div key={card.job_id || card.url || i} className="job-card">
+                <div className="job-card-top">
+                  <a
+                    href={card.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="job-card-title"
+                  >
+                    {card.title || "Untitled role"} <ExternalLink size={12} />
+                  </a>
+                  {card.match && (
+                    <span className={`job-match-badge ${card.match}`}>{card.match}</span>
+                  )}
+                </div>
+                <div className="job-card-meta">
+                  {card.employer && <span>{card.employer}</span>}
+                  {card.location && <span>{card.location}</span>}
+                  {card.requested_role && <span>Role: {card.requested_role}</span>}
+                </div>
+                {evText && <div className="job-card-evidence">{evText}</div>}
+                {card.verified_at && (
+                  <div className="job-card-checked">Checked: {card.verified_at}</div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // Older checkpoints may still contain the legacy refusal marker.
 function cleanMessageContent(content) {
   return String(content || "").replace(/^<!--\s*out_of_context\s*-->\s*/i, "");
@@ -454,6 +549,7 @@ export default function App() {
     abortRef.current = controller;
     let accumulated = "";
     let unverifiedCitations = [];
+    let jobResults = null;
     let currentThreadId = threadId;
 
     const callbacks = {
@@ -474,6 +570,9 @@ export default function App() {
         lastTokenTimeRef.current = performance.now();
         setStreamingStatus("");
         setStreamingContent((prev) => prev + token);
+      },
+      onJobResults: (evt) => {
+        jobResults = evt;
       },
       onCitations: (evt) => {
         if (Array.isArray(evt?.unverified) && evt.unverified.length > 0) {
@@ -505,7 +604,7 @@ export default function App() {
         ? ((finalTokenTimestamp - inputStartTimeRef.current) / 1000).toFixed(2)
         : null;
 
-      if (accumulated) {
+      if (accumulated || jobResults) {
         setMessages((prev) => [
           ...prev,
           {
@@ -513,6 +612,7 @@ export default function App() {
             content: accumulated,
             lastTokenDuration: durationSec,
             unverifiedCitations,
+            job_results: jobResults,
           },
         ]);
       }
@@ -821,11 +921,12 @@ export default function App() {
                           <div className="message-content markdown-body">
                             <ReactMarkdown
                               remarkPlugins={[remarkGfm]}
-                              components={markdownComponents}
+                              components={buildJobSafeMarkdownComponents(msg.job_results)}
                             >
                               {displayContent}
                             </ReactMarkdown>
                           </div>
+                          <JobResultsSection jobResults={msg.job_results} />
                           {Array.isArray(msg.unverifiedCitations) &&
                             msg.unverifiedCitations.length > 0 && (
                               <div className="citation-footnote">

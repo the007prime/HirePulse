@@ -261,23 +261,6 @@ def test_role_matching_specializations_and_seniority():
     assert best_match(["Backend Engineer"], "Backend Engineer") == (0, "Backend Engineer")
 
 
-def test_ats_url_mappers_greenhouse_lever_ashby():
-    from app.agent.tools.job_listings import ashby_api_url, greenhouse_board, lever_api_url
-
-    assert greenhouse_board("https://job-boards.greenhouse.io/gitlab/jobs/8775507002") == (
-        "https://boards-api.greenhouse.io/v1/boards/gitlab/jobs/8775507002"
-    )
-    assert greenhouse_board("https://job-boards.greenhouse.io/gitlab") == (
-        "https://boards-api.greenhouse.io/v1/boards/gitlab/jobs"
-    )
-    assert lever_api_url("https://jobs.lever.co/acme/12345678-1234-1234-1234-1234567890ab") == (
-        "https://api.lever.co/v0/postings/acme/12345678-1234-1234-1234-1234567890ab?mode=json"
-    )
-    assert ashby_api_url("https://jobs.ashbyhq.com/linear") == (
-        "https://api.ashbyhq.com/posting-api/job-board/linear"
-    )
-
-
 def test_scraper_js_fallback_does_not_trigger_on_concise_static_html():
     from app.agent.tools.scraper import _needs_js_fallback
 

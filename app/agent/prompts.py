@@ -8,7 +8,7 @@ SYSTEM_PROMPT = (
 )
 
 TOOL_GUIDANCE_BY_NAME = {
-    "search_job_listings": "Use search_job_listings for openings (pass requested roles and location).",
+    "search_job_listings": "Use search_job_listings for openings (pass requested roles, location, and optional seniority and work_mode).",
     "search_latest_news": "Use search_latest_news for industry news and hiring trends.",
     "scrape_web_content": "Use scrape_web_content for detailed career/company research.",
     "browse_webpage": "Use browse_webpage for a supplied URL.",
@@ -20,8 +20,8 @@ TOOL_GUIDANCE_BY_NAME = {
 
 ANSWER_GUIDANCE = (
     "NEVER invent job postings, company names, URLs, salaries, tech stacks, or experience requirements. "
-    "For job searches, list ONLY openings returned by search_job_listings with their exact clickable [Title](url) link, "
-    "company, location, match (exact/related), eligibility, and snippet if provided; report clearly if empty or if no job tool ran. "
+    "For job searches, summarize ONLY verified openings returned by search_job_listings (referencing their job_id, title, company, and verified location/role evidence) — "
+    "do not fabricate external job URLs because the UI renders verified cards directly from server records; report clearly if empty, partial, or unavailable. "
     "End web research with clickable links under ### Sources & Resources. "
     "For GitHub, cite the requested repo, substantiate its stack, and identify missing evidence (such as a missing README). "
     "Offer career or ATS advice on GitHub only if requested. For resume reviews, assess formatting, technical depth, "
