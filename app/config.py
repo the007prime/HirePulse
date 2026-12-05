@@ -51,6 +51,7 @@ GEMINI_API = os.getenv("GEMINI_API") or os.getenv("GOOGLE_API_KEY")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
 JINA_API_KEY = os.getenv("JINA_API_KEY")
+FIRECRAWL_API_KEY = os.getenv("FIRECRAWL_API_KEY")
 
 # Web Scraping Configuration
 SCRAPE_TIMEOUT_SECONDS = float(os.getenv("SCRAPE_TIMEOUT_SECONDS", "12.0"))
@@ -70,7 +71,7 @@ if LANGFUSE_HOST:
     os.environ["LANGFUSE_HOST"] = LANGFUSE_HOST
     os.environ["LANGFUSE_BASE_URL"] = LANGFUSE_HOST
 
-MODEL_NAME = os.getenv("MODEL_NAME", "meta-llama/llama-3.3-70b-instruct")
+MODEL_NAME = os.getenv("MODEL_NAME", "baidu/ernie-5.5-flash-preview:free")
 FALLBACK_MODEL_NAME = os.getenv("FALLBACK_MODEL_NAME", "meta-llama/llama-3.1-8b-instruct")
 OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "models/gemini-embedding-2")
@@ -82,8 +83,8 @@ CORS_ORIGINS = [
 ]
 
 # Scope routing and external readers
-ROUTER_MODEL_NAME = os.getenv("ROUTER_MODEL_NAME", FALLBACK_MODEL_NAME)
-ENABLE_JINA_FALLBACK = os.getenv("ENABLE_JINA_FALLBACK", "false").lower() in {"true", "1", "yes"}
+DECIDER_MODEL = os.getenv("DECIDER_MODEL") or "perplexity/pplx-decider-flash-v1.3:free"
+ENABLE_JINA_FALLBACK = os.getenv("ENABLE_JINA_FALLBACK", "true").lower() in {"true", "1", "yes"}
 GITHUB_READ_TOKEN = os.getenv("GITHUB_READ_TOKEN")
 
 # LinkedIn / Job Search MCP Configuration

@@ -14,19 +14,19 @@ from app.agent.tools.scraper import (
 from app.config import GITHUB_READ_TOKEN, SCRAPE_MAX_CHARS, SCRAPE_MAX_PAGES
 
 
-def _search_duckduckgo_pkg(query: str, max_results: int = 5) -> List[Dict[str, str]]:
+def _search_duckduckgo_pkg(query: str, max_results: int = 5, prefer_news: bool = True) -> List[Dict[str, str]]:
     """Attempt search using duckduckgo_search package."""
     from duckduckgo_search import DDGS
 
     with DDGS() as ddgs:
-        # First try dedicated news tab
         results: List[Dict[str, Any]] = []
-        try:
-            results = list(ddgs.news(query, max_results=max_results))
-        except Exception:
-            results = []
+        if prefer_news:
+            try:
+                results = list(ddgs.news(query, max_results=max_results))
+            except Exception:
+                results = []
 
-        # Fallback to general text search if news returned nothing
+        # Use general text search for non-news queries or when news returned nothing
         if not results:
             results = list(ddgs.text(query, max_results=max_results))
 
@@ -122,7 +122,7 @@ def _search_httpx_fallback(query: str, max_results: int = 5) -> List[Dict[str, s
     return parsed
 
 
-def _search_tavily(query: str, max_results: int = 5) -> List[Dict[str, str]]:
+def _search_tavily(query: str, max_results: int = 5, prefer_news: bool = True) -> List[Dict[str, str]]:
     """Attempt search using Tavily API if key is present."""
     from tavily import TavilyClient
 
@@ -131,7 +131,7 @@ def _search_tavily(query: str, max_results: int = 5) -> List[Dict[str, str]]:
         raise ValueError("TAVILY_API_KEY not set")
 
     client = TavilyClient(api_key=api_key)
-    res = client.search(query=query, topic="news", max_results=max_results)
+    res = client.search(query=query, topic="news" if prefer_news else "general", max_results=max_results)
     parsed: List[Dict[str, str]] = []
     for r in res.get("results", []):
         parsed.append({
@@ -139,25 +139,25 @@ def _search_tavily(query: str, max_results: int = 5) -> List[Dict[str, str]]:
             "url": r.get("url", ""),
             "snippet": r.get("content", ""),
             "date": r.get("published_date", "Recent"),
-            "source": "Tavily News",
+            "source": "Tavily News" if prefer_news else "Tavily Search",
         })
     return parsed
 
 
-def _run_web_search(query: str, max_results: int = 5) -> Tuple[List[Dict[str, str]], List[str]]:
+def _run_web_search(query: str, max_results: int = 5, prefer_news: bool = True) -> Tuple[List[Dict[str, str]], List[str]]:
     """Run the search waterfall (Tavily -> DDGS -> direct httpx) and return (articles, error_notes)."""
     articles: List[Dict[str, str]] = []
     error_notes: List[str] = []
 
     if os.getenv("TAVILY_API_KEY"):
         try:
-            articles = _search_tavily(query, max_results=max_results)
+            articles = _search_tavily(query, max_results=max_results, prefer_news=prefer_news)
         except Exception as e:
             error_notes.append(f"Tavily search notice: {e}")
 
     if not articles:
         try:
-            articles = _search_duckduckgo_pkg(query, max_results=max_results)
+            articles = _search_duckduckgo_pkg(query, max_results=max_results, prefer_news=prefer_news)
         except Exception as e:
             error_notes.append(f"DDGS search notice: {e}")
 
@@ -271,7 +271,7 @@ def scrape_web_content(query: str, max_pages: int = SCRAPE_MAX_PAGES) -> str:
         )
 
     capped_pages = max(1, min(int(max_pages or SCRAPE_MAX_PAGES), 5))
-    articles, error_notes = _run_web_search(query.strip(), max_results=capped_pages)
+    articles, error_notes = _run_web_search(query.strip(), max_results=capped_pages, prefer_news=False)
     if not articles:
         details = f" (Details: {'; '.join(error_notes)})" if error_notes else ""
         return f"No web pages found to scrape for '{query}'{details}."

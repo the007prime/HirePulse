@@ -16,6 +16,7 @@ import trafilatura
 
 from app.config import (
     ENABLE_JINA_FALLBACK,
+    FIRECRAWL_API_KEY,
     JINA_API_KEY,
     SCRAPE_MAX_CHARS,
     SCRAPE_MIN_CONTENT_CHARS,
@@ -385,12 +386,56 @@ def _fetch_tier2_jina(url: str, timeout: float = SCRAPE_TIMEOUT_SECONDS) -> Scra
         return ScrapeResult(url=url, method="tier2_jina", error=f"Jina Reader fallback failed: {exc}")
 
 
+def _fetch_tier2_firecrawl(url: str, timeout: float = SCRAPE_TIMEOUT_SECONDS) -> ScrapeResult:
+    """Tier 2c: Firecrawl /v1/scrape fallback when Jina Reader fails or is rate-limited."""
+    if not FIRECRAWL_API_KEY:
+        return ScrapeResult(url=url, method="tier2_firecrawl", error="FIRECRAWL_API_KEY not set.")
+
+    headers = {
+        "Authorization": f"Bearer {FIRECRAWL_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "url": url,
+        "formats": ["markdown"],
+        "onlyMainContent": True,
+    }
+
+    try:
+        with httpx.Client(timeout=max(timeout, 20.0), follow_redirects=True) as client:
+            resp = client.post("https://api.firecrawl.dev/v1/scrape", headers=headers, json=payload)
+            resp.raise_for_status()
+
+        body = resp.json()
+        if not body.get("success", True):
+            return ScrapeResult(
+                url=url,
+                method="tier2_firecrawl",
+                error=f"Firecrawl error: {body.get('error', 'unknown error')}",
+            )
+
+        data = body.get("data") or {}
+        markdown = (data.get("markdown") or "").strip()
+        if not markdown:
+            return ScrapeResult(url=url, method="tier2_firecrawl", error="Firecrawl returned empty markdown.")
+
+        title = ((data.get("metadata") or {}).get("title") or "").strip()
+        return ScrapeResult(url=url, title=title, content=markdown, method="tier2_firecrawl")
+    except Exception as exc:
+        return ScrapeResult(url=url, method="tier2_firecrawl", error=f"Firecrawl fallback failed: {exc}")
+
+
+def _needs_further_fallback(res: ScrapeResult) -> bool:
+    """Return True if a result is failed or shorter than the minimum content threshold."""
+    return not res.ok or len(res.content) < SCRAPE_MIN_CONTENT_CHARS
+
+
 def scrape_url(
     url: str,
     focus_query: Optional[str] = None,
     max_chars: int = SCRAPE_MAX_CHARS,
 ) -> ScrapeResult:
-    """Scrape a single URL using Tier 1 (httpx+trafilatura) -> Tier 2a (Tavily) -> Tier 2b (Jina)."""
+    """Scrape a single URL: Tier 1 (httpx) -> Tier 2a (Tavily) -> Tier 2b (Jina) -> Tier 2c (Firecrawl)."""
     is_valid, msg_or_url = validate_public_url(url)
     if not is_valid:
         return ScrapeResult(url=url, method="error", error=msg_or_url)
@@ -408,10 +453,16 @@ def scrape_url(
                 best_res = t2_res
 
         # Tier 2b: Jina Reader if we still don't have adequate content
-        if ENABLE_JINA_FALLBACK and (not best_res.ok or len(best_res.content) < SCRAPE_MIN_CONTENT_CHARS):
+        if ENABLE_JINA_FALLBACK and _needs_further_fallback(best_res):
             jina_res = _fetch_tier2_jina(clean_url)
             if jina_res.ok and len(jina_res.content) > len(best_res.content):
                 best_res = jina_res
+
+        # Tier 2c: Firecrawl fallback if Jina failed, was disabled, or returned sparse content
+        if FIRECRAWL_API_KEY and _needs_further_fallback(best_res):
+            fc_res = _fetch_tier2_firecrawl(clean_url)
+            if fc_res.ok and len(fc_res.content) > len(best_res.content):
+                best_res = fc_res
 
     if best_res.ok:
         focused, was_truncated = focus_and_truncate(
@@ -484,6 +535,22 @@ def scrape_urls(
                     jina_res = future.result()
                     if jina_res.ok and len(jina_res.content) > len(results_by_url[u].content):
                         results_by_url[u] = jina_res
+                except Exception:
+                    pass
+
+    # 3b. Tier 2c (Firecrawl) concurrently for any URLs still missing adequate content after Jina
+    remaining_for_firecrawl = [
+        u for u in remaining_for_jina if _needs_further_fallback(results_by_url[u])
+    ]
+    if FIRECRAWL_API_KEY and remaining_for_firecrawl:
+        with ThreadPoolExecutor(max_workers=min(len(remaining_for_firecrawl), 3)) as executor:
+            future_map = {executor.submit(_fetch_tier2_firecrawl, u): u for u in remaining_for_firecrawl}
+            for future in as_completed(future_map):
+                u = future_map[future]
+                try:
+                    fc_res = future.result()
+                    if fc_res.ok and len(fc_res.content) > len(results_by_url[u].content):
+                        results_by_url[u] = fc_res
                 except Exception:
                     pass
 

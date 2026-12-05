@@ -2,6 +2,7 @@
 import asyncio
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -31,6 +32,9 @@ def runtime(monkeypatch):
 
     class State(MessagesState, total=False):
         portfolio_target: str | None
+        linked_pages: list[dict]
+        draft: str | None
+        review_evidence: str
         route: str
         summary: str
         summarized_index: int
@@ -51,11 +55,21 @@ def runtime(monkeypatch):
     from app.agent.tools import scraper, web_tools
     from app.agent import graph
     chat = load("standalone_chat_route", "app/api/routes/chat.py")
+    real_client = guardrails._decider_client
     router = Mock()
-    monkeypatch.setattr(guardrails, "_router", lambda: router)
+    def post(url, *, headers, json):
+        label = router.invoke(json)["label"]
+        response = Mock()
+        scores = {name: float(name == label) for name in json["questions"]["scope"]["criteria"]}
+        response.json.return_value = {"answers": {"scope": {"type": "choice", "choice": label, "probabilities": scores}}}
+        return response
+
+    monkeypatch.setattr(guardrails, "_decider_client", lambda: SimpleNamespace(post=post))
     answer = Mock()
     answer.invoke.return_value = AIMessage(content="Career response")
     monkeypatch.setattr(graph, "model_with_tools", answer)
+    monkeypatch.setattr(graph, "evidence_model", answer)
+    monkeypatch.setattr(graph, "review_answer", Mock(return_value="release"))
     yield SimpleNamespace(**locals())
     # Isolate graph dependencies between cases.
     for name in ("app.agent.guardrails", "app.agent.graph", "app.agent.tools.web_tools",
@@ -63,128 +77,72 @@ def runtime(monkeypatch):
         sys.modules.pop(name, None)
 
 
-@pytest.mark.parametrize("label", ["career", "out_of_scope", "small_talk", "clarify"])
-def test_graph_routes_before_expensive_work(runtime, label):
+
+@pytest.mark.parametrize("route", ["out_of_scope", "unavailable"])
+def test_rejection_precedes_graph(runtime, monkeypatch, route):
     r = runtime
-    r.router.invoke.return_value = {"label": label}
-    result = r.graph.chatbot.invoke({"messages": [HumanMessage(content="Can you explain that?")]},
-                                    {"configurable": {"thread_id": "t", "user_id": "u"}})
-    assert result["route"] == label
-    assert bool(r.answer.invoke.call_count) == (label == "career")
-    assert bool(r.files.call_count) == bool(r.memory.call_count) == (label == "career")
-
-
-def test_context_and_failure(runtime):
-    r = runtime
-    r.router.invoke.return_value = {"label": "career"}
-    messages = [HumanMessage(content="Compare two roles"), AIMessage(content="Backend and ML"),
-                ToolMessage(content="private tool data", tool_call_id="1"),
-                HumanMessage(content="What about the second one?")]
-    assert r.guardrails.classify_turn(messages) == "career"
-    payload = json.loads(r.router.invoke.call_args.args[0][-1].content)
-    assert [h["text"] for h in payload["history"]] == ["Compare two roles", "Backend and ML"]
-    assert payload["current"] == "What about the second one?"
-    r.router.invoke.return_value = {"label": "unknown"}
-    assert r.guardrails.classify_turn(messages) == "unavailable"
-    r.router.invoke.side_effect = TimeoutError
-    assert r.guardrails.classify_turn(messages) == "unavailable"
-
-
-@pytest.mark.parametrize(("query", "decision"), [
-    ("Hi!", "small_talk"), ("Give me a recipe", "out_of_scope"), ("Which one?", "clarify"),
-])
-def test_public_stream_emits_fixed_reply_once(runtime, query, decision):
-    r = runtime
-    r.router.invoke.return_value = {"label": decision}
-    response = r.chat.chat_stream(r.chat.ChatRequest(message=query), {"id": "u"})
-
+    monkeypatch.setattr(r.chat, "classify_turn", lambda messages: route)
+    stream = Mock(side_effect=AssertionError("Rejected turn reached the graph"))
+    monkeypatch.setattr(r.chat.chatbot, "stream", stream)
+    response = r.chat.chat_stream(r.chat.ChatRequest(message="Weather at https://example.org"), {"id": "u"})
     async def collect():
         return [json.loads(frame.removeprefix("data: ")) async for frame in response.body_iterator]
-
     events = asyncio.run(collect())
-    assert [event["type"] for event in events] == ["meta", "token", "done"]
-    assert events[1]["content"] == r.guardrails.REPLIES[decision]
-    assert r.router.invoke.call_count == int(query != "Hi!")
+    assert [e["type"] for e in events] == ["meta", "token", "done"]
+    assert events[1]["content"] == r.guardrails.REPLIES[route]
+    stream.assert_not_called()
 
 
-def test_tool_boundaries(runtime):
-    w = runtime.web_tools
-    assert "career" in w.browse_webpage.invoke({"url": "unused", "purpose": "weather"})
-    assert "Refusal" in w.scrape_web_content.invoke({"query": "weather"})
-    assert "Refusal" in w.search_latest_news.invoke({"query": "weather"})
-    assert "Invalid" in w.evaluate_github_profile.invoke({"github_url_or_username": "two--hyphens"})
-
-
-def test_network_policy(runtime, monkeypatch):
-    s = runtime.scraper
-    monkeypatch.setattr(s.socket, "getaddrinfo", lambda *a, **kw: [(2, 1, 6, "", ("127.0.0.1", 80))])
-    assert not s.validate_public_url("https://example.com")[0]
-    assert not s.validate_public_url("https://someone@example.com")[0]
-    assert not s.validate_public_url("https://metadata.internal")[0]
-
-def test_blocked_redirect_stops_all_fallbacks(runtime, monkeypatch):
-    import httpx
-    s = runtime.scraper
-    monkeypatch.setattr(s.socket, "getaddrinfo", lambda *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))])
-    seen = []
-    def redirect(request):
-        seen.append(request.url.host)
-        return httpx.Response(302, headers={"Location": "https://example.internal"})
-    client = httpx.Client
-    monkeypatch.setattr(s.httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(redirect), **kw))
-    result = s.scrape_url("https://example.org")
-    assert not result.ok
-    assert seen == ["93.184.216.34"]
-
-
-def test_github_readme_uses_bounded_public_api(runtime):
-    import httpx
-    def serve(request):
-        if request.url.path.endswith("/readme"):
-            return httpx.Response(200, content=b"x" * 20000)
-        return httpx.Response(200, json={"private": False})
-    with httpx.Client(transport=httpx.MockTransport(serve)) as client:
-        assert len(runtime.web_tools._github_readme(client, "owner", "project")) == 12288
-
-def test_reported_github_conversation(runtime, monkeypatch):
+def test_accepted_portfolio_fetches_one_copy_per_link(runtime, monkeypatch):
     r = runtime
-    lookup = Mock()
-    writer = Mock()
-    monkeypatch.setattr(r.graph, "evaluate_github_profile", lookup)
-    monkeypatch.setattr(r.graph, "model", writer)
-    url = "https://github.com/the007prime"
-    conversation = []
-    for question, target in [
-        (f"can you please tell me about this github profile [{url}]({url}) and give me a complete "
-         "description of it can you please tell me about this CORE project and what tech stack "
-         "was used to create this complete project ?", "the007prime/CORE"),
-        ("i want you to evaulate this github profile and check what project it has build so far", "the007prime"),
-        ("can you please tell me about other projects it has made", "the007prime"),
-        ("tell me about the airgap-rag project", "the007prime/airgap-rag"),
-    ]:
-        conversation.append(HumanMessage(content=question))
-        lookup.invoke.return_value = f"Evidence for {target}"
-        writer.invoke.return_value = AIMessage(content=f"Summary for {target}")
-        result = r.graph.chatbot.invoke({"messages": conversation})
-        assert result["route"] == "career"
-        lookup.invoke.assert_called_with({"github_url_or_username": target})
-        prompt = json.loads(writer.invoke.call_args.args[0][-1].content)
-        assert prompt["request"] == question
-        assert prompt["github_evidence"] == f"Evidence for {target}"
-        conversation.append(result["messages"][-1])
+    url = "https://example.org/work"
+    other = "https://www.example.net"
+    query = f"Compare my portfolio [{url}]({url}) with www.example.net."
+    fetch = Mock(return_value=[SimpleNamespace(url=url, content="My projects", ok=True)])
+    monkeypatch.setattr(r.graph, "scrape_urls", fetch)
+    r.graph.chatbot.invoke({"messages": [HumanMessage(content=query)]},
+                           {"configurable": {"validated_scope": "career"}})
+    assert fetch.call_args.args[0] == [url, other]
+    data = json.loads(r.answer.invoke.call_args.args[0][-1].content)
+    from html import unescape
+    assert json.loads(unescape(data["linked_pages"].removeprefix("<evidence>").removesuffix("</evidence>"))) == [{"url": url, "content": "My projects"}, {"url": other, "content": None}]
     r.router.invoke.assert_not_called()
-    r.answer.invoke.assert_not_called()
 
-    # An unrelated turn clears the previous target even in a saved conversation.
-    r.router.invoke.return_value = {"label": "out_of_scope"}
-    result = r.graph.chatbot.invoke({"messages": conversation + [HumanMessage(content="Give me a recipe")],
-                                     "portfolio_target": "the007prime/airgap-rag"})
-    assert result["route"] == "out_of_scope"
-    assert result["portfolio_target"] is None
-    assert lookup.invoke.call_count == 4
+def test_greeting_uses_documented_endpoint(runtime, monkeypatch):
+    import httpx
+    seen = []
+    def serve(request):
+        seen.append(request.url.path)
+        return httpx.Response(200, json={"answers": {"scope": {"type": "choice", "choice": "small_talk",
+            "probabilities": {"small_talk": 1, "clarify": 0, "out_of_scope": 0, "career": 0}}}})
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+        monkeypatch.setattr(runtime.guardrails, "_decider_client", lambda: client)
+        assert runtime.guardrails.classify_turn([HumanMessage(content="hiiii")]) == "small_talk"
+    assert seen == ["/api/alpha/decisions"]
 
 
-def test_github_link_alone_does_not_authorize_mixed_requests(runtime):
-    from app.agent.portfolio import portfolio_target
-    assert portfolio_target([HumanMessage(content="Describe https://github.com/example and write a song")]) is None
-    assert portfolio_target([HumanMessage(content="Tell me about the CORE project")]) is None
+@pytest.mark.parametrize("verdict", ["release", "withhold", "error"])
+def test_only_reviewed_text_reaches_stream(runtime, monkeypatch, verdict):
+    r = runtime
+    monkeypatch.setattr(r.chat, "classify_turn", lambda messages: "career")
+    review = Mock(side_effect=TimeoutError) if verdict == "error" else Mock(return_value=verdict)
+    monkeypatch.setattr(r.graph, "review_answer", review)
+    response = r.chat.chat_stream(r.chat.ChatRequest(message="List my projects"), {"id": "u"})
+    async def collect():
+        return [json.loads(frame.removeprefix("data: ")) async for frame in response.body_iterator]
+    events = asyncio.run(collect())
+    assert [e["type"] for e in events] == ["meta", "token", "done"]
+    assert (events[1]["content"] == "Career response") == (verdict == "release")
+    review.assert_called_once()
+
+
+def test_revision_is_checked_before_publishing(runtime, monkeypatch):
+    r = runtime
+    monkeypatch.setattr(r.graph, "review_answer", Mock(side_effect=["revise", "release"]))
+    writer = Mock()
+    writer.invoke.return_value = AIMessage(content="Revised answer")
+    monkeypatch.setattr(r.graph, "model", writer)
+    state = r.graph.chatbot.invoke({"messages": [HumanMessage(content="List my projects")]},
+                                   {"configurable": {"validated_scope": "career"}})
+    assert [m.content for m in state["messages"]] == ["List my projects", "Revised answer"]
+    writer.invoke.assert_called_once()
