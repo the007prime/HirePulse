@@ -4,7 +4,7 @@ from app.memory.ltm import ltm_store
 
 @tool
 def save_user_memory(fact: str, config: RunnableConfig) -> str:
-    """Save an important fact, user preference, instruction, or personal detail about the user into long-term memory for future conversations."""
+    """Save a durable user career preference or target role to long-term memory."""
     user_id = config.get('configurable', {}).get("user_id", "default_user")
     result = ltm_store.add_memory(fact, user_id=user_id)
     mem_id = result.get("id")
@@ -21,7 +21,7 @@ def save_user_memory(fact: str, config: RunnableConfig) -> str:
 
 @tool
 def recall_user_memories(topic: str, config: RunnableConfig) -> str:
-    """Search long-term memory for past historical facts, detailed notes, past job applications, or preferences not already present in the active user profile."""
+    """Search older long-term memories for this user when needed."""
     user_id = config.get("configurable", {}).get("user_id", "default_user")
     memories = ltm_store.search_memories(topic, user_id=user_id)
     if not memories:

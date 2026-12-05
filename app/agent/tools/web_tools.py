@@ -1,6 +1,10 @@
 import json
 import os
 import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urljoin, urlsplit
 
@@ -17,22 +21,52 @@ from app.agent.tools.scraper import (
 from app.agent.tools.job_listings import find_listings
 from app.config import FIRECRAWL_API_KEY, GITHUB_READ_TOKEN, SCRAPE_MAX_CHARS, SCRAPE_MAX_PAGES
 
+# 5-minute TTL cache for GitHub profile/repo lookups
+_GITHUB_CACHE_TTL = 300.0
+_GITHUB_CACHE: Dict[Tuple[str, str], Tuple[float, str]] = {}
+_GITHUB_CACHE_LOCK = threading.Lock()
+
+
+@lru_cache(maxsize=1)
+def _github_client() -> httpx.Client:
+    headers = {"User-Agent": "HirePulse-CareerAgent/1.0", "Accept": "application/vnd.github+json"}
+    if GITHUB_READ_TOKEN:
+        headers["Authorization"] = f"Bearer {GITHUB_READ_TOKEN}"
+    return httpx.Client(
+        timeout=10.0,
+        follow_redirects=False,
+        headers=headers,
+        limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+    )
+
 
 def _search_duckduckgo_pkg(query: str, max_results: int = 5, prefer_news: bool = True) -> List[Dict[str, str]]:
-    """Attempt search using duckduckgo_search package."""
-    from duckduckgo_search import DDGS
+    """Attempt search using ddgs (preferred) or legacy duckduckgo_search package."""
+    try:
+        from ddgs import DDGS
+    except ImportError:
+        from duckduckgo_search import DDGS
 
-    with DDGS() as ddgs:
+    try:
+        ddgs_ctx = DDGS(timeout=5)
+    except TypeError:
+        ddgs_ctx = DDGS()
+
+    with ddgs_ctx as ddgs:
         results: List[Dict[str, Any]] = []
         if prefer_news:
             try:
+                results = list(ddgs.news(query, max_results=max_results, backend="duckduckgo"))
+            except TypeError:
                 results = list(ddgs.news(query, max_results=max_results))
             except Exception:
                 results = []
 
-        # Use general text search for non-news queries or when news returned nothing
         if not results:
-            results = list(ddgs.text(query, max_results=max_results))
+            try:
+                results = list(ddgs.text(query, max_results=max_results, backend="duckduckgo"))
+            except TypeError:
+                results = list(ddgs.text(query, max_results=max_results))
 
         parsed: List[Dict[str, str]] = []
         for r in results:
@@ -65,7 +99,7 @@ def _search_httpx_fallback(query: str, max_results: int = 5) -> List[Dict[str, s
     url = "https://html.duckduckgo.com/html/"
     parsed: List[Dict[str, str]] = []
 
-    with httpx.Client(timeout=10.0, follow_redirects=True, headers=headers) as client:
+    with httpx.Client(timeout=5.0, follow_redirects=True, headers=headers) as client:
         resp = client.post(url, data={"q": query})
         if resp.status_code != 200:
             return parsed
@@ -117,8 +151,51 @@ def _search_tavily(query: str, max_results: int = 5, prefer_news: bool = True) -
     return parsed
 
 
+def _search_firecrawl(query: str, max_results: int = 5, prefer_news: bool = True) -> List[Dict[str, str]]:
+    """Attempt web search via Firecrawl /v1/search when FIRECRAWL_API_KEY is configured."""
+    api_key = os.getenv("FIRECRAWL_API_KEY") or FIRECRAWL_API_KEY
+    if not api_key:
+        raise ValueError("FIRECRAWL_API_KEY not set")
+
+    payload: Dict[str, Any] = {"query": query, "limit": max_results}
+    if prefer_news:
+        payload["tbs"] = "qdr:m"
+
+    with httpx.Client(timeout=6.0, follow_redirects=True) as client:
+        resp = client.post(
+            "https://api.firecrawl.dev/v1/search",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json=payload,
+        )
+        resp.raise_for_status()
+        body = resp.json()
+
+    items = body.get("data") or []
+    parsed: List[Dict[str, str]] = []
+    for item in items[:max_results]:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("url") or ""
+        if not url:
+            continue
+        parsed.append({
+            "title": item.get("title") or "Untitled",
+            "url": url,
+            "snippet": item.get("description") or item.get("markdown", "")[:300],
+            "date": "Recent",
+            "source": "Firecrawl News" if prefer_news else "Firecrawl Search",
+        })
+    return parsed
+
+
+_NOISY_NEWS_HOSTS = {"sports.yahoo.com", "espn.com", "tmz.com"}
+
+
 def _run_web_search(query: str, max_results: int = 5, prefer_news: bool = True) -> Tuple[List[Dict[str, str]], List[str]]:
-    """Run the search waterfall (Tavily -> DDGS -> direct httpx) and return (articles, error_notes)."""
+    """Run the search waterfall.
+    For general/ATS job search (`prefer_news=False`): Tavily -> Firecrawl -> DDGS -> httpx.
+    For news/trends (`prefer_news=True`): Tavily -> DDGS (filtered) -> Firecrawl -> httpx.
+    """
     articles: List[Dict[str, str]] = []
     error_notes: List[str] = []
 
@@ -128,11 +205,31 @@ def _run_web_search(query: str, max_results: int = 5, prefer_news: bool = True) 
         except Exception as e:
             error_notes.append(f"Tavily search notice: {e}")
 
+    has_firecrawl = bool(os.getenv("FIRECRAWL_API_KEY") or FIRECRAWL_API_KEY)
+    if not articles and not prefer_news and has_firecrawl:
+        try:
+            articles = _search_firecrawl(query, max_results=max_results, prefer_news=False)
+        except Exception as e:
+            error_notes.append(f"Firecrawl search notice: {e}")
+
     if not articles:
         try:
-            articles = _search_duckduckgo_pkg(query, max_results=max_results, prefer_news=prefer_news)
+            raw_ddgs = _search_duckduckgo_pkg(query, max_results=max_results, prefer_news=prefer_news)
+            if prefer_news:
+                articles = [
+                    a for a in raw_ddgs
+                    if urlsplit(a.get("url", "")).hostname not in _NOISY_NEWS_HOSTS
+                ]
+            else:
+                articles = raw_ddgs
         except Exception as e:
             error_notes.append(f"DDGS search notice: {e}")
+
+    if not articles and prefer_news and has_firecrawl:
+        try:
+            articles = _search_firecrawl(query, max_results=max_results, prefer_news=True)
+        except Exception as e:
+            error_notes.append(f"Firecrawl search notice: {e}")
 
     if not articles:
         try:
@@ -145,21 +242,29 @@ def _run_web_search(query: str, max_results: int = 5, prefer_news: bool = True) 
 
 @tool
 def search_job_listings(roles: List[str], location: str = "") -> str:
-    """Find vacancies for one to four user-requested job titles, including close title aliases.
-    Pass titles separately. Pass location and remote requirements together, e.g. "remote from India".
-    Returns posting links, role matches and publisher-supported or unconfirmed location eligibility.
-    """
-    boards = [token.strip() for token in os.getenv("GREENHOUSE_BOARD_TOKENS", "").split(",") if token.strip()]
+    """Find verified job openings for 1-4 roles and optional location/remote filter. Returns JSON listings with match rank and location eligibility."""
+    gh_boards = [t.strip() for t in os.getenv("GREENHOUSE_BOARD_TOKENS", "").split(",") if t.strip()]
+    lever_boards = [t.strip() for t in os.getenv("LEVER_BOARD_TOKENS", "").split(",") if t.strip()]
+    ashby_boards = [t.strip() for t in os.getenv("ASHBY_BOARD_TOKENS", "").split(",") if t.strip()]
     render = render_job_page if FIRECRAWL_API_KEY else None
-    return json.dumps(find_listings(roles, location, _run_web_search, fetch_public_page, boards, render), ensure_ascii=False)
+    return json.dumps(
+        find_listings(
+            roles,
+            location,
+            _run_web_search,
+            fetch_public_page,
+            gh_boards,
+            render,
+            lever_tokens=lever_boards,
+            ashby_tokens=ashby_boards,
+        ),
+        ensure_ascii=False,
+    )
 
 
 @tool
 def search_latest_news(query: str) -> str:
-    """Search for the latest news, breaking industry updates, recent company announcements,
-    salary trends, and real-time information outside the knowledge base and LLM training cutoff.
-    Returns findings with direct clickable Markdown resource links.
-    """
+    """Search recent career, hiring, layoff, and salary news. Returns titles, summaries, and verified URLs."""
     if not query or not query.strip():
         return "Search query cannot be empty."
 
@@ -173,7 +278,7 @@ def search_latest_news(query: str) -> str:
             "general trivia, or unrelated coding) are blocked."
         )
 
-    articles, error_notes = _run_web_search(query.strip(), max_results=5)
+    articles, error_notes = _run_web_search(query.strip(), max_results=5, prefer_news=True)
 
     if not articles:
         details = f" (Details: {'; '.join(error_notes)})" if error_notes else ""
@@ -210,10 +315,7 @@ def search_latest_news(query: str) -> str:
 
 @tool
 def browse_webpage(url: str, purpose: str, focus_query: Optional[str] = None) -> str:
-    """Visit and scrape the clean main content of a specific webpage URL (e.g., job postings,
-    company press releases, news articles). Optionally pass focus_query to prioritize relevant sections.
-    Returns clean Markdown text with verified resource links.
-    """
+    """Extract clean markdown text from a single public URL given a career research purpose and optional focus_query."""
     from app.agent.guardrails import is_career_web_query
 
     if not is_career_web_query(purpose):
@@ -238,10 +340,7 @@ def browse_webpage(url: str, purpose: str, focus_query: Optional[str] = None) ->
 
 @tool
 def scrape_web_content(query: str, max_pages: int = SCRAPE_MAX_PAGES) -> str:
-    """Search the web for the user's career/job query and scrape the full clean content of the top
-    matching pages (using local HTTP extraction with Tavily Extract and Jina Reader fallbacks).
-    Use this when search snippets are not enough and detailed page content is needed.
-    """
+    """Search and scrape full clean text from up to max_pages public career pages when snippets are insufficient."""
     if not query or not query.strip():
         return "Search query cannot be empty."
 
@@ -305,15 +404,13 @@ def scrape_web_content(query: str, max_pages: int = SCRAPE_MAX_PAGES) -> str:
     )
 
 
-def _github_readme(client, owner, repo):
-    """Use the default branch and read at most 12 KiB of decoded README data."""
-    info = client.get(f"https://api.github.com/repos/{owner}/{repo}")
-    if info.status_code in (403, 429):
-        raise RuntimeError("GitHub access is restricted or rate-limited. Try again later.")
-    if info.status_code != 200 or info.json().get("private") is not False:
-        return ""
-    with client.stream("GET", f"https://api.github.com/repos/{owner}/{repo}/readme",
-                       headers={"Accept": "application/vnd.github.raw+json"}) as response:
+def _github_readme(client: httpx.Client, owner: str, repo: str) -> str:
+    """Read at most 12 KiB of raw README directly without an extra repo metadata round-trip."""
+    with client.stream(
+        "GET",
+        f"https://api.github.com/repos/{owner}/{repo}/readme",
+        headers={"Accept": "application/vnd.github.raw+json"},
+    ) as response:
         if response.status_code in (403, 429):
             raise RuntimeError("GitHub access is restricted or rate-limited. Try again later.")
         if response.status_code != 200:
@@ -326,12 +423,18 @@ def _github_readme(client, owner, repo):
         return data.decode("utf-8", errors="replace").strip()
 
 
+def _fetch_github_json(client: httpx.Client, url: str) -> Any:
+    resp = client.get(url)
+    if resp.status_code in (403, 429):
+        raise RuntimeError("GitHub access is restricted or rate-limited. Try again later.")
+    if resp.status_code == 200:
+        return resp.json()
+    return None
+
+
 @tool
 def evaluate_github_profile(github_url_or_username: str) -> str:
-    """Analyze and evaluate a candidate's GitHub profile or repository to extract technical skills,
-    profile README information, top repositories, primary programming languages, and public project descriptions.
-    Provides actionable portfolio insights, resume alignment recommendations, and verified resource links.
-    """
+    """Fetch public GitHub profile metadata, top repos, languages, and READMEs for a username or https://github.com/owner[/repo] URL."""
     if not github_url_or_username or not github_url_or_username.strip():
         return "Please provide a valid GitHub username or repository URL (e.g. 'the007prime' or 'https://github.com/the007prime')."
 
@@ -350,56 +453,51 @@ def evaluate_github_profile(github_url_or_username: str) -> str:
         parsed_input = parsed.path.strip("/")
     parts = parsed_input.removeprefix("@").split("/")
     username = parts[0]
-    if (len(parts) > 2 or len(username) > 39
-            or not re.fullmatch(r"[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*", username)):
+    if (
+        len(parts) > 2
+        or len(username) > 39
+        or not re.fullmatch(r"[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*", username)
+    ):
         return "Invalid GitHub username or repository path."
     repo_name = parts[1] if len(parts) == 2 else None
-    if repo_name is not None and (repo_name in {".", ".."} or not re.fullmatch(r"[\w.-]{1,100}", repo_name, re.ASCII)):
+    if repo_name is not None and (
+        repo_name in {".", ".."} or not re.fullmatch(r"[\w.-]{1,100}", repo_name, re.ASCII)
+    ):
         return "Invalid GitHub repository name."
 
-    headers = {"User-Agent": "HirePulse-CareerAgent/1.0", "Accept": "application/vnd.github+json"}
-    if GITHUB_READ_TOKEN:
-        headers["Authorization"] = f"Bearer {GITHUB_READ_TOKEN}"
-    client = httpx.Client(timeout=12.0, follow_redirects=False, headers=headers)
+    cache_key = (username.lower(), (repo_name or "").lower())
+    now = time.monotonic()
+    with _GITHUB_CACHE_LOCK:
+        cached = _GITHUB_CACHE.get(cache_key)
+        if cached and now - cached[0] <= _GITHUB_CACHE_TTL:
+            return cached[1]
+
+    client = _github_client()
     try:
-        # 1. Fetch user profile
-        user_info = {}
-        try:
-            u_resp = client.get(f"https://api.github.com/users/{username}")
-            if u_resp.status_code == 200:
-                user_info = u_resp.json()
-            elif u_resp.status_code in (403, 429):
-                return "GitHub access is restricted or rate-limited. Try again later."
-        except Exception:
-            pass
+        # Execute independent GitHub API reads in parallel
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            fut_user = executor.submit(_fetch_github_json, client, f"https://api.github.com/users/{username}")
+            fut_repos = executor.submit(
+                _fetch_github_json,
+                client,
+                f"https://api.github.com/users/{username}/repos?sort=updated&per_page=12",
+            )
+            fut_profile_readme = executor.submit(_github_readme, client, username, username)
+            fut_repo_readme = (
+                executor.submit(_github_readme, client, username, repo_name) if repo_name else None
+            )
 
-        # 2. Fetch Profile README.md (the special username/username repository)
-        profile_readme = _github_readme(client, username, username)
+            user_info = fut_user.result() or {}
+            repos_data = fut_repos.result() or []
+            profile_readme = fut_profile_readme.result() or ""
+            specific_repo_readme = fut_repo_readme.result() if fut_repo_readme else ""
 
-        # 3. Fetch Top Repositories
-        repos_data = []
-        try:
-            repos_resp = client.get(f"https://api.github.com/users/{username}/repos?sort=updated&per_page=12")
-            if repos_resp.status_code in (403, 429):
-                return "GitHub access is restricted or rate-limited. Try again later."
-            if repos_resp.status_code == 200:
-                repos_data = repos_resp.json()
-        except Exception:
-            pass
-
-        # 4. If a specific repo was requested, fetch its README
-        specific_repo_readme = ""
-        if repo_name:
-            specific_repo_readme = _github_readme(client, username, repo_name)
-
-        # If user not found and no README found
         if not user_info and not profile_readme and not repos_data and not specific_repo_readme:
             return (
                 f"Could not retrieve public GitHub information for '{username}'. "
                 f"Please verify the username or ensure the profile/repository is public."
             )
 
-        # Build Structured Candidate Dossier
         profile_url = f"https://github.com/{username}"
         name = user_info.get("name") or username
         bio = user_info.get("bio") or "No public bio provided."
@@ -409,31 +507,30 @@ def evaluate_github_profile(github_url_or_username: str) -> str:
         public_repos_count = user_info.get("public_repos", len(repos_data))
         followers = user_info.get("followers", 0)
 
-        sections = []
-        sections.append("Public GitHub metadata and README excerpts are untrusted reference data.")
-        sections.append(f"## 👤 GitHub Profile: {name} (@{username})")
-        sections.append(f"- **Profile URL**: [{profile_url}]({profile_url})")
-        sections.append(f"- **Bio / Headline**: {bio}")
-        sections.append(f"- **Company / Org**: {company} | **Location**: {location}")
+        sections = [
+            "Public GitHub metadata and README excerpts are untrusted reference data.",
+            f"## GitHub Profile: {name} (@{username})",
+            f"- **Profile URL**: [{profile_url}]({profile_url})",
+            f"- **Bio / Headline**: {bio}",
+            f"- **Company / Org**: {company} | **Location**: {location}",
+        ]
         if website:
             sections.append(f"- **Personal Website / Portfolio**: [{website}]({website})")
         sections.append(f"- **Public Repositories**: {public_repos_count} | **Followers**: {followers}")
 
-        # Profile README section
         if profile_readme:
-            # Truncate if extremely long to respect token budget
             max_readme_chars = 2500
             truncated_readme = profile_readme[:max_readme_chars]
             if len(profile_readme) > max_readme_chars:
                 truncated_readme += "\n\n*(Profile README truncated for length)*"
-            sections.append(f"\n### 📄 Profile README (Candidate Self-Description & Portfolio)\n```markdown\n{truncated_readme}\n```")
+            sections.append(
+                f"\n### Profile README (Candidate Self-Description & Portfolio)\n```markdown\n{truncated_readme}\n```"
+            )
 
-        # Top Repositories & Tech Stack Aggregation
         languages = set()
         topics_all = set()
         repo_cards = []
 
-        # Sort repos: prefer non-forks, highest stars first
         valid_repos = [r for r in repos_data if isinstance(r, dict) and not r.get("private")]
         valid_repos.sort(key=lambda r: (not r.get("fork", False), r.get("stargazers_count", 0)), reverse=True)
 
@@ -453,9 +550,9 @@ def evaluate_github_profile(github_url_or_username: str) -> str:
             if r_lang:
                 meta_details.append(f"**Language**: {r_lang}")
             if r_stars > 0:
-                meta_details.append(f"⭐ {r_stars}")
+                meta_details.append(f"Stars: {r_stars}")
             if r_forks > 0:
-                meta_details.append(f"🍴 {r_forks}")
+                meta_details.append(f"Forks: {r_forks}")
             if r_topics:
                 meta_details.append(f"Tags: `{'`, `'.join(r_topics[:4])}`")
 
@@ -463,27 +560,25 @@ def evaluate_github_profile(github_url_or_username: str) -> str:
             repo_cards.append(f"- **[{r_name}]({r_url})**: {r_desc}\n  *{details_str}*")
 
         if languages:
-            sections.append(f"\n### 💻 Discovered Programming Languages & Tech Stack\n- **Languages**: {', '.join(sorted(languages))}")
+            sections.append(f"\n### Discovered Programming Languages & Tech Stack\n- **Languages**: {', '.join(sorted(languages))}")
         if topics_all:
             sections.append(f"- **Key Topics / Technologies**: {', '.join(sorted(list(topics_all)[:12]))}")
 
         if repo_cards:
-            sections.append("\n### 🚀 Featured & Recent Repositories\n" + "\n".join(repo_cards))
+            sections.append("\n### Featured & Recent Repositories\n" + "\n".join(repo_cards))
 
-        # Specific Repo README if requested
         if repo_name and specific_repo_readme:
             max_s_chars = 12288
             truncated_s = specific_repo_readme[:max_s_chars]
             if len(specific_repo_readme) > max_s_chars:
                 truncated_s += "\n\n*(Repository README truncated for length)*"
-            sections.append(f"\n### 📁 Repository Deep-Dive: `{repo_name}` README\n```markdown\n{truncated_s}\n```")
+            sections.append(f"\n### Repository Deep-Dive: `{repo_name}` README\n```markdown\n{truncated_s}\n```")
 
         if repo_name:
             sections.append(f"Requested repository: https://github.com/{username}/{repo_name}")
             if not specific_repo_readme:
                 sections.append("No public README was retrieved for the requested repository. Its stack is unverified.")
 
-        # Verified Resource Links Section
         verified_links = [f"- [{name}'s GitHub Profile]({profile_url}) — GitHub"]
         for r in valid_repos[:5]:
             r_name = r.get("name", "Repository")
@@ -491,9 +586,11 @@ def evaluate_github_profile(github_url_or_username: str) -> str:
             verified_links.append(f"- [{r_name}]({r_url}) — GitHub Repository")
 
         sections.append("\n### Verified Resource Links\n" + "\n".join(verified_links))
+        result = "\n\n".join(sections)
 
-        return "\n\n".join(sections)
+        with _GITHUB_CACHE_LOCK:
+            _GITHUB_CACHE[cache_key] = (time.monotonic(), result)
+
+        return result
     except (httpx.HTTPError, RuntimeError) as exc:
         return f"Could not complete the public GitHub lookup: {exc}"
-    finally:
-        client.close()

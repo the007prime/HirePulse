@@ -1,5 +1,6 @@
 """Resolve common public portfolio requests to an owner or owner/repository."""
 import re
+from urllib.parse import urlsplit
 
 from langchain_core.messages import HumanMessage
 
@@ -17,13 +18,40 @@ PROFILE_ONLY = ASK + r" (?:the |this |their )?github profile(?: and (?:check|sho
 
 
 def _previous_owner(messages):
-    # User-supplied links are authoritative, including in existing checkpoints.
     for message in reversed(messages):
         if isinstance(message, HumanMessage) and isinstance(message.content, str):
             owners = {m["owner"].lower() for m in LINK.finditer(message.content)}
             if owners:
                 return owners.pop() if len(owners) == 1 else None
     return None
+
+
+def github_targets_in_text(text: str) -> list[str]:
+    """Extract all github.com owner or owner/repo targets mentioned in text."""
+    if not isinstance(text, str):
+        return []
+    cleaned = re.sub(r"\[([^\]]*)\]\((https://github\.com/[^)\s]+)\)", r"\2", text, flags=re.I)
+    targets: list[str] = []
+    for m in LINK.finditer(cleaned):
+        owner = m["owner"]
+        repo = m["repo"]
+        target = f"{owner}/{repo}" if repo else owner
+        if target not in targets:
+            targets.append(target)
+    return targets
+
+
+def is_github_profile_or_repo_url(url: str) -> bool:
+    """Return True when a URL points to a github.com owner or owner/repo page
+    (which should be read via GitHub API rather than raw HTML scraping)."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    if parts.hostname not in {"github.com", "www.github.com"}:
+        return False
+    segs = [s for s in parts.path.strip("/").split("/") if s]
+    return 1 <= len(segs) <= 2
 
 
 def portfolio_target(messages):
@@ -54,15 +82,17 @@ def portfolio_target(messages):
     return None
 
 
-def public_links(text):
+def public_links(text: str, *, exclude_github: bool = False) -> list[str]:
     """Collect explicit web links without making a network request."""
     urls = []
-    for match in re.finditer(r"""(?i)(?:https?://|(?<![\w@/])www\.)[^\s<>\[\]"']+""", text):
+    for match in re.finditer(r"""(?i)(?:https?://|(?<![\w@/])www\.)[^\s<>\[\]"']+""", text or ""):
         url = match.group().rstrip(".,;:!?")
         while url.endswith(")") and url.count(")") > url.count("("):
             url = url[:-1]
         if url.lower().startswith("www."):
             url = "https://" + url
+        if exclude_github and is_github_profile_or_repo_url(url):
+            continue
         if url not in urls:
             urls.append(url)
     return urls

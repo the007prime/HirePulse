@@ -8,7 +8,7 @@ from app.auth.security import (
     verify_password,
 )
 
-from app.memory.stm import pool
+from app.memory.stm import get_pool
 router = APIRouter()
 
 @router.post("/signup", response_model = TokenResponse)
@@ -16,7 +16,7 @@ def signup(req: UserAuthRequest):
     email = req.email.lower().strip()
     pw_hash = hash_password(req.password)
 
-    with pool.connection() as conn:
+    with get_pool().connection() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT 1 FROM users WHERE email=%s", (email,))
             if cur.fetchone():
@@ -25,7 +25,8 @@ def signup(req: UserAuthRequest):
             cur.execute(
                 "INSERT INTO users (email, hashed_password) VALUES(%s, %s) RETURNING id", (email, pw_hash)
             )
-            user_id = str(cur.fetchone()['id'])
+            row = cur.fetchone()
+            user_id = str(row["id"] if isinstance(row, dict) else row[0])
 
     token = create_access_token(user_id=user_id, email=email)
     return TokenResponse(
@@ -37,7 +38,7 @@ def signup(req: UserAuthRequest):
 @router.post("/login", response_model = TokenResponse)
 def login(req: UserAuthRequest):
     email = req.email.lower().strip()
-    with pool.connection() as conn:
+    with get_pool().connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """SELECT id, hashed_password FROM users

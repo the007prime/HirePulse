@@ -10,6 +10,7 @@ import {
   getStoredToken,
   getStoredUser,
   streamChat,
+  streamRegenerate,
   uploadDocuments,
 } from "./api";
 import AuthScreen from "./components/AuthScreen";
@@ -236,6 +237,7 @@ export default function App() {
   const [input, setInput] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
   const [streamingContent, setStreamingContent] = useState("");
+  const [streamingStatus, setStreamingStatus] = useState("");
   const [copiedIdx, setCopiedIdx] = useState(null);
   const [isLoadingThread, setIsLoadingThread] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
@@ -261,6 +263,7 @@ export default function App() {
     setMessages([]);
     setActiveFiles([]);
     setStreamingContent("");
+    setStreamingStatus("");
     setIsStreaming(false);
     setError("");
     setUploadSuccess("");
@@ -404,6 +407,7 @@ export default function App() {
       ]);
     }
     setStreamingContent("");
+    setStreamingStatus("");
     setIsStreaming(false);
   }
 
@@ -437,39 +441,64 @@ export default function App() {
     }
   }
 
-  async function executeChatStream(promptText, threadId = activeThreadId) {
+  async function executeChatStream(promptText, threadId = activeThreadId, regenerateOptions = null) {
     setError("");
     setUploadSuccess("");
     setIsStreaming(true);
     setStreamingContent("");
+    setStreamingStatus("");
     inputStartTimeRef.current = performance.now();
     lastTokenTimeRef.current = null;
 
     const controller = new AbortController();
     abortRef.current = controller;
     let accumulated = "";
+    let unverifiedCitations = [];
     let currentThreadId = threadId;
 
+    const callbacks = {
+      signal: controller.signal,
+      onMeta: (evt) => {
+        if (evt.thread_id && !currentThreadId) {
+          currentThreadId = evt.thread_id;
+          setActiveThreadId(evt.thread_id);
+        }
+      },
+      onStatus: (evt) => {
+        if (evt?.message) {
+          setStreamingStatus(evt.message);
+        }
+      },
+      onToken: (token) => {
+        accumulated += token;
+        lastTokenTimeRef.current = performance.now();
+        setStreamingStatus("");
+        setStreamingContent((prev) => prev + token);
+      },
+      onCitations: (evt) => {
+        if (Array.isArray(evt?.unverified) && evt.unverified.length > 0) {
+          unverifiedCitations = evt.unverified;
+        }
+      },
+      onError: (errMsg) => {
+        setError(errMsg || "Streaming error encountered");
+      },
+    };
+
     try {
-      await streamChat({
-        threadId: currentThreadId,
-        message: promptText,
-        signal: controller.signal,
-        onMeta: (evt) => {
-          if (evt.thread_id && !currentThreadId) {
-            currentThreadId = evt.thread_id;
-            setActiveThreadId(evt.thread_id);
-          }
-        },
-        onToken: (token) => {
-          accumulated += token;
-          lastTokenTimeRef.current = performance.now();
-          setStreamingContent((prev) => prev + token);
-        },
-        onError: (errMsg) => {
-          setError(errMsg || "Streaming error encountered");
-        },
-      });
+      if (regenerateOptions && currentThreadId) {
+        await streamRegenerate({
+          threadId: currentThreadId,
+          messageIndex: regenerateOptions.messageIndex,
+          ...callbacks,
+        });
+      } else {
+        await streamChat({
+          threadId: currentThreadId,
+          message: promptText,
+          ...callbacks,
+        });
+      }
 
       const finalTokenTimestamp = lastTokenTimeRef.current || performance.now();
       const durationSec = inputStartTimeRef.current
@@ -483,6 +512,7 @@ export default function App() {
             role: "assistant",
             content: accumulated,
             lastTokenDuration: durationSec,
+            unverifiedCitations,
           },
         ]);
       }
@@ -500,6 +530,7 @@ export default function App() {
       abortRef.current = null;
       setIsStreaming(false);
       setStreamingContent("");
+      setStreamingStatus("");
     }
   }
 
@@ -549,7 +580,7 @@ export default function App() {
     // Remove the assistant message being regenerated and any following messages
     setMessages((prev) => prev.slice(0, assistantIndex));
 
-    await executeChatStream(promptText, activeThreadId);
+    await executeChatStream(promptText, activeThreadId, { messageIndex: assistantIndex });
   }
 
   async function handleCopy(text, idx) {
@@ -618,7 +649,7 @@ export default function App() {
         <div className="sidebar-header">
           <div className="brand-row">
             <span className="brand-dot" />
-            <span className="brand">Agentic RAG Chat</span>
+            <span className="brand">HirePulse</span>
           </div>
           <button
             type="button"
@@ -708,7 +739,7 @@ export default function App() {
             {isStreaming && (
               <div className="streaming-badge">
                 <span className="pulse-dot" />
-                <span>Streaming</span>
+                <span>{streamingStatus || "Streaming"}</span>
               </div>
             )}
           </div>
@@ -770,7 +801,7 @@ export default function App() {
             <div className="empty-state">
               <h2>Upload & Ask Anything</h2>
               <p>
-                Attach a resume (PDF, CSV, Markdown), README (.md), or portfolio files,
+                Attach a resume (PDF, DOCX, CSV, Markdown), README (.md), or portfolio files,
                 provide a GitHub profile link to evaluate, or ask any career question.
               </p>
             </div>
@@ -786,14 +817,22 @@ export default function App() {
                     </div>
                     <div className="message-bubble">
                       {msg.role === "assistant" ? (
-                        <div className="message-content markdown-body">
-                          <ReactMarkdown
-                            remarkPlugins={[remarkGfm]}
-                            components={markdownComponents}
-                          >
-                            {displayContent}
-                          </ReactMarkdown>
-                        </div>
+                        <>
+                          <div className="message-content markdown-body">
+                            <ReactMarkdown
+                              remarkPlugins={[remarkGfm]}
+                              components={markdownComponents}
+                            >
+                              {displayContent}
+                            </ReactMarkdown>
+                          </div>
+                          {Array.isArray(msg.unverifiedCitations) &&
+                            msg.unverifiedCitations.length > 0 && (
+                              <div className="citation-footnote">
+                                Some links could not be verified against live tool outputs
+                              </div>
+                            )}
+                        </>
                       ) : (
                         <div className="message-content">{msg.content}</div>
                       )}
@@ -872,7 +911,7 @@ export default function App() {
                       ) : (
                         <div className="thinking-row">
                           <span className="thinking-text">
-                            Analyzing context & generating...
+                            {streamingStatus || "Analyzing context & generating..."}
                           </span>
                           <span className="cursor-blink" />
                         </div>
@@ -910,7 +949,7 @@ export default function App() {
               ref={fileInputRef}
               type="file"
               multiple
-              accept=".pdf,.csv,.md,.markdown,.txt,.json,.yaml,.yml,.rst,.html,.htm,.py,.log"
+              accept=".pdf,.docx,.csv,.md,.markdown,.txt,.json,.yaml,.yml,.rst,.html,.htm,.py,.log"
               style={{ display: "none" }}
               onChange={handleFileUpload}
             />

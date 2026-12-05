@@ -7,6 +7,7 @@ import re
 import socket
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urljoin
 
@@ -48,6 +49,12 @@ JS_CHALLENGE_MARKERS = (
     "cf-browser-verification",
 )
 
+SPA_SHELL_RE = re.compile(
+    r'<div[^>]+id=["\'](?:root|app|__next|__nuxt)["\'][^>]*>\s*</div>',
+    re.I,
+)
+SEMANTIC_HTML_RE = re.compile(r"<(?:p|article|main|h1|h2|li|table)\b", re.I)
+
 BLOCKED_HOSTNAMES = {
     "localhost",
     "localhost.localdomain",
@@ -66,6 +73,17 @@ TEXT_CONTENT_TYPES = (
 )
 
 
+@lru_cache(maxsize=1)
+def _shared_http_client() -> httpx.Client:
+    """Pooled HTTP client for external reader APIs (Jina, Firecrawl)."""
+    return httpx.Client(
+        timeout=SCRAPE_TIMEOUT_SECONDS,
+        follow_redirects=True,
+        headers=DEFAULT_HEADERS,
+        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+    )
+
+
 @dataclass
 class ScrapeResult:
     """Structured result from scraping a single URL."""
@@ -73,7 +91,7 @@ class ScrapeResult:
     url: str
     title: str = ""
     content: str = ""
-    method: str = "none"  # tier1_httpx | tier2_tavily | tier2_jina | error
+    method: str = "none"  # tier1_httpx | tier2_tavily | tier2_jina | tier2_firecrawl | error
     error: Optional[str] = None
     truncated: bool = False
 
@@ -116,8 +134,13 @@ def _destination(url):
         raise UnsafeDestination("Invalid URL.")
     target = httpx.URL(url.strip())
     host = target.host.lower().rstrip(".")
-    if (target.scheme not in {"http", "https"} or not host or target.userinfo
-            or host in BLOCKED_HOSTNAMES or host.endswith((".internal", ".local", ".localhost"))):
+    if (
+        target.scheme not in {"http", "https"}
+        or not host
+        or target.userinfo
+        or host in BLOCKED_HOSTNAMES
+        or host.endswith((".internal", ".local", ".localhost"))
+    ):
         raise UnsafeDestination("Only public HTTP(S) destinations are allowed.")
     port = target.port or (443 if target.scheme == "https" else 80)
     addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -183,7 +206,6 @@ def extract_clean_content(raw_html: str) -> Tuple[str, str]:
                 lines.append(text)
 
         if lines:
-            # Deduplicate consecutive identical lines
             deduped: List[str] = []
             for line in lines:
                 if not deduped or deduped[-1] != line:
@@ -200,15 +222,29 @@ def extract_clean_content(raw_html: str) -> Tuple[str, str]:
     return title, clean_html_text(bounded_html)
 
 
-def _needs_js_fallback(text: str, status_code: Optional[int] = None) -> bool:
-    """Detect whether Tier 1 output is likely a JS-rendered shell or soft bot block."""
+def _needs_js_fallback(
+    text: str,
+    status_code: Optional[int] = None,
+    raw_html: str = "",
+) -> bool:
+    """Detect whether Tier 1 output is likely a JS-rendered shell or soft bot block,
+    without falsely triggering on valid concise static HTML pages (e.g. example.com)."""
     if status_code in (401, 403, 429, 503):
         return True
     stripped = (text or "").strip()
-    if len(stripped) < SCRAPE_MIN_CONTENT_CHARS:
-        return True
     lower = stripped.lower()
-    return any(marker in lower for marker in JS_CHALLENGE_MARKERS)
+    if any(marker in lower for marker in JS_CHALLENGE_MARKERS):
+        return True
+    if raw_html and SPA_SHELL_RE.search(raw_html) and len(stripped) < SCRAPE_MIN_CONTENT_CHARS:
+        return True
+    if len(stripped) < 80:
+        return True
+    if len(stripped) < SCRAPE_MIN_CONTENT_CHARS:
+        # Concise static HTML pages with semantic paragraphs/articles don't need Jina
+        if raw_html and SEMANTIC_HTML_RE.search(raw_html) and not SPA_SHELL_RE.search(raw_html):
+            return False
+        return True
+    return False
 
 
 def focus_and_truncate(
@@ -235,7 +271,6 @@ def focus_and_truncate(
     if len(paragraphs) <= 2:
         return content[:max_chars], True
 
-    # Always preserve the lead/intro paragraph for context, then rank remaining by relevance
     lead = paragraphs[0]
     scored: List[Tuple[int, int, str]] = []
     for idx, para in enumerate(paragraphs[1:], start=1):
@@ -243,7 +278,6 @@ def focus_and_truncate(
         hits = sum(1 for kw in keywords if kw in lower_p)
         scored.append((hits, -idx, para))
 
-    # If nothing matched keywords, fall back to sequential head truncation
     if not any(item[0] > 0 for item in scored):
         return content[:max_chars], True
 
@@ -269,14 +303,21 @@ def focus_and_truncate(
 def fetch_public_page(url: str, timeout: float = SCRAPE_TIMEOUT_SECONDS) -> Tuple[str, str]:
     """Return the final URL and bounded page body after validating every hop."""
     current = url
-    with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False,
-                      headers=DEFAULT_HEADERS, limits=httpx.Limits(max_keepalive_connections=0)) as client:
+    with httpx.Client(
+        timeout=timeout,
+        follow_redirects=False,
+        trust_env=False,
+        headers=DEFAULT_HEADERS,
+        limits=httpx.Limits(max_keepalive_connections=0),
+    ) as client:
         for hop in range(6):
             target, ip = _destination(current)
-            # Connect to the vetted address. Preserve the origin for HTTP Host and TLS validation.
-            with client.stream("GET", target.copy_with(host=ip),
-                               headers={"Host": target.netloc.decode("ascii")},
-                               extensions={"sni_hostname": target.host}) as resp:
+            with client.stream(
+                "GET",
+                target.copy_with(host=ip),
+                headers={"Host": target.netloc.decode("ascii")},
+                extensions={"sni_hostname": target.host},
+            ) as resp:
                 if resp.is_redirect:
                     location = resp.headers.get("location")
                     if not location or hop == 5:
@@ -297,14 +338,11 @@ def fetch_public_page(url: str, timeout: float = SCRAPE_TIMEOUT_SECONDS) -> Tupl
 
 
 def _fetch_tier1_httpx(url: str, timeout: float = SCRAPE_TIMEOUT_SECONDS) -> Tuple[ScrapeResult, bool]:
-    """Tier 1: Fast local HTTP fetch + Trafilatura/BS4 extraction.
-
-    Returns (ScrapeResult, should_try_tier2).
-    """
+    """Tier 1: Fast local HTTP fetch + Trafilatura/BS4 extraction."""
     try:
         _, body = fetch_public_page(url, timeout)
         title, text = extract_clean_content(body)
-        needs_t2 = _needs_js_fallback(text)
+        needs_t2 = _needs_js_fallback(text, raw_html=body)
         return ScrapeResult(url=url, title=title, content=text, method="tier1_httpx"), needs_t2
 
     except (ValueError, httpx.InvalidURL, OSError) as exc:
@@ -372,9 +410,8 @@ def _fetch_tier2_jina(url: str, timeout: float = SCRAPE_TIMEOUT_SECONDS) -> Scra
         headers["Authorization"] = f"Bearer {JINA_API_KEY}"
 
     try:
-        with httpx.Client(timeout=timeout, follow_redirects=True, headers=headers) as client:
-            resp = client.get(jina_url)
-            resp.raise_for_status()
+        resp = _shared_http_client().get(jina_url, headers=headers, timeout=timeout)
+        resp.raise_for_status()
 
         text = resp.text.strip()
         if not text:
@@ -399,10 +436,16 @@ def render_job_page(url: str, timeout: float) -> Tuple[str, str]:
     timeout = min(timeout, 12)
     try:
         with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-            response = client.post("https://api.firecrawl.dev/v2/scrape",
-                                   headers={"Authorization": f"Bearer {FIRECRAWL_API_KEY}"},
-                                   json={"url": target, "formats": ["rawHtml"], "maxAge": 0,
-                                         "timeout": int(timeout * 1000)})
+            response = client.post(
+                "https://api.firecrawl.dev/v2/scrape",
+                headers={"Authorization": f"Bearer {FIRECRAWL_API_KEY}"},
+                json={
+                    "url": target,
+                    "formats": ["rawHtml"],
+                    "maxAge": 0,
+                    "timeout": int(timeout * 1000),
+                },
+            )
             response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict) or not payload.get("success"):
@@ -410,11 +453,15 @@ def render_job_page(url: str, timeout: float) -> Tuple[str, str]:
         data = payload.get("data") or {}
         meta = data.get("metadata") or {}
         final = meta.get("url") or target
-        html = data.get("rawHtml")
-        if (int(meta.get("statusCode", 200)) >= 400 or not validate_public_url(final)[0]
-                or not isinstance(html, str) or len(html.encode("utf-8")) > MAX_RAW_HTML_BYTES):
+        raw_html = data.get("rawHtml")
+        if (
+            int(meta.get("statusCode", 200)) >= 400
+            or not validate_public_url(final)[0]
+            or not isinstance(raw_html, str)
+            or len(raw_html.encode("utf-8")) > MAX_RAW_HTML_BYTES
+        ):
             return url, ""
-        return final, html
+        return final, raw_html
     except (httpx.HTTPError, ValueError, TypeError, AttributeError):
         return url, ""
 
@@ -435,9 +482,13 @@ def _fetch_tier2_firecrawl(url: str, timeout: float = SCRAPE_TIMEOUT_SECONDS) ->
     }
 
     try:
-        with httpx.Client(timeout=max(timeout, 20.0), follow_redirects=True) as client:
-            resp = client.post("https://api.firecrawl.dev/v1/scrape", headers=headers, json=payload)
-            resp.raise_for_status()
+        resp = _shared_http_client().post(
+            "https://api.firecrawl.dev/v1/scrape",
+            headers=headers,
+            json=payload,
+            timeout=max(timeout, 20.0),
+        )
+        resp.raise_for_status()
 
         body = resp.json()
         if not body.get("success", True):
@@ -478,20 +529,17 @@ def scrape_url(
 
     best_res = t1_res
     if try_t2:
-        # Tier 2a: Tavily Extract (if key configured)
         if TAVILY_API_KEY:
             t2_map = _fetch_tier2_tavily_extract([clean_url])
             t2_res = t2_map.get(clean_url)
             if t2_res and t2_res.ok and len(t2_res.content) > len(t1_res.content):
                 best_res = t2_res
 
-        # Tier 2b: Jina Reader if we still don't have adequate content
         if ENABLE_JINA_FALLBACK and _needs_further_fallback(best_res):
             jina_res = _fetch_tier2_jina(clean_url)
             if jina_res.ok and len(jina_res.content) > len(best_res.content):
                 best_res = jina_res
 
-        # Tier 2c: Firecrawl fallback if Jina failed, was disabled, or returned sparse content
         if FIRECRAWL_API_KEY and _needs_further_fallback(best_res):
             fc_res = _fetch_tier2_firecrawl(clean_url)
             if fc_res.ok and len(fc_res.content) > len(best_res.content):
@@ -545,7 +593,7 @@ def scrape_urls(
             if try_t2:
                 tier2_candidates.append(u)
 
-    # 2. Batch Tier 2a (Tavily Extract) for any URLs that needed JS/bot fallback
+    # 2. Batch Tier 2a (Tavily Extract)
     remaining_for_jina: List[str] = []
     if tier2_candidates and TAVILY_API_KEY:
         t2_map = _fetch_tier2_tavily_extract(tier2_candidates)
@@ -558,7 +606,7 @@ def scrape_urls(
     else:
         remaining_for_jina = tier2_candidates
 
-    # 3. Tier 2b (Jina Reader) concurrently for any remaining failed/sparse URLs
+    # 3. Tier 2b (Jina Reader) concurrently
     if ENABLE_JINA_FALLBACK and remaining_for_jina:
         with ThreadPoolExecutor(max_workers=min(len(remaining_for_jina), 3)) as executor:
             future_map = {executor.submit(_fetch_tier2_jina, u): u for u in remaining_for_jina}
@@ -571,7 +619,7 @@ def scrape_urls(
                 except Exception:
                     pass
 
-    # 3b. Tier 2c (Firecrawl) concurrently for any URLs still missing adequate content after Jina
+    # 3b. Tier 2c (Firecrawl) concurrently
     remaining_for_firecrawl = [
         u for u in remaining_for_jina if _needs_further_fallback(results_by_url[u])
     ]
