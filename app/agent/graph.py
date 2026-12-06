@@ -85,10 +85,19 @@ model_with_tools = primary_llm.bind_tools(tools).with_fallbacks(
 )
 
 
-# Once a page has been read, only local document retrieval is available.
+# Once an external page or external tool has been read, only local document retrieval is available.
+# After local document/memory retrieval, allow job search without opening arbitrary URL-fetching tools.
+INTERNAL_TOOLS = {"search_knowledge_base", "recall_user_memories", "save_user_memory"}
+RESUME_FOLLOWUP_TOOLS = {"search_knowledge_base", "search_linkedin_jobs"}
 document_tools = [t for t in tools if t.name == "search_knowledge_base"]
 evidence_model = (primary_llm.bind_tools(document_tools).with_fallbacks([fallback_llm.bind_tools(document_tools)])
                   if document_tools else model)
+resume_followup_list = [t for t in tools if t.name in RESUME_FOLLOWUP_TOOLS]
+resume_followup_model = (
+    primary_llm.bind_tools(resume_followup_list).with_fallbacks([fallback_llm.bind_tools(resume_followup_list)])
+    if resume_followup_list
+    else model
+)
 
 
 def evidence_block(data):
@@ -207,8 +216,20 @@ def Chatnode(state: convo, config: Optional[RunnableConfig] = None):
                                "user_preferences": ltm_facts, "summary": summary})
     active_msgs = [m.model_copy(update={"content": evidence_block(m.content)}) if isinstance(m, ToolMessage)
                    else m for m in active_msgs]
-    external = state.get("linked_pages") or any(isinstance(m, ToolMessage) for m in active_msgs)
-    selected_model = evidence_model if external else model_with_tools
+    external = bool(state.get("linked_pages")) or any(
+        isinstance(m, ToolMessage) and m.name not in INTERNAL_TOOLS
+        for m in active_msgs
+    )
+    used_internal = not external and any(
+        isinstance(m, ToolMessage) and m.name in INTERNAL_TOOLS
+        for m in active_msgs
+    )
+    if external:
+        selected_model = evidence_model
+    elif used_internal:
+        selected_model = resume_followup_model
+    else:
+        selected_model = model_with_tools
 
     # Merge incoming config so LangGraph stream callbacks are preserved
     call_config = dict(config) if config else {}
@@ -229,6 +250,8 @@ def Chatnode(state: convo, config: Optional[RunnableConfig] = None):
         # Fallback to invoking with base config if callbacks caused issue
         response = selected_model.invoke(active_msgs, config={**(config or {}), 'tags': ['career_answer']})
     if external and any(call["name"] != "search_knowledge_base" for call in response.tool_calls):
+        return {"draft": "", "review_evidence": ""}
+    if used_internal and any(call["name"] not in RESUME_FOLLOWUP_TOOLS for call in response.tool_calls):
         return {"draft": "", "review_evidence": ""}
     return {
         **draft_update(response, evidence),

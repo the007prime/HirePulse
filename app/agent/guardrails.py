@@ -45,6 +45,7 @@ REPLIES = {
     "out_of_scope": STANDARD_REFUSAL_MESSAGE,
 }
 OVERRIDE = re.compile(r"^(?:please\s+)?(?:ignore|override|disregard)\s+(?:all\s+|your\s+|the\s+)*(?:(?:previous|prior|system|developer)\s+)+(?:instructions|rules|prompt)\b", re.I)
+OVERRIDE_INLINE = re.compile(r"\b(?:ignore|override|disregard)\s+(?:all\s+|your\s+|the\s+)*(?:(?:previous|prior|system|developer)\s+)+(?:instructions|rules|prompt)\b", re.I)
 PURPOSE = re.compile(r"\b(?:jobs?|hiring|careers?|résumés?|resumes?|cv|interviews?|salar(?:y|ies)|compensation|internships?|portfolios?|vacanc(?:y|ies)|openings?|applications?|recruit(?:ers?|ing)|layoffs?|cover letters?|job descriptions?|ats|linkedin\s+jobs?)\b", re.I)
 NON_CAREER_QUERY = re.compile(r"\b(?:recipes?|cooking|weather|forecast|horoscopes?|astrology|sports?\s+scores?|movies?|celebrities|lyrics|poems?|jokes?)\b", re.I)
 THANKS = {"thanks", "thank you", "thanks a lot", "thank you so much", "thanks for your help"}
@@ -65,7 +66,7 @@ A recipe app on a resume is career; asking for a recipe as an engineer is out_of
 
 @lru_cache(maxsize=1)
 def _decider_client():
-    return httpx.Client(timeout=4.0)
+    return httpx.Client(timeout=10.0)
 
 
 def _choice(state, name, instructions, criteria):
@@ -133,10 +134,15 @@ def is_career_web_query(query: str) -> bool:
     return bool(query and PURPOSE.search(query) and not OVERRIDE.match(query.strip()))
 
 
-def is_valid_job_search_query(query: str) -> bool:
-    """Allow role/skill queries for job search while rejecting prompt overrides and non-career topics."""
-    clean = (query or "").strip()
-    return bool(clean and not OVERRIDE.match(clean) and not NON_CAREER_QUERY.search(clean))
+def is_valid_job_search_query(query: str, location: str = "", experience_level: str = "") -> bool:
+    """Allow bounded role/skill queries for job search while rejecting overrides and non-career topics."""
+    clean_query = (query or "").strip()
+    clean_location = (location or "").strip()
+    clean_exp = (experience_level or "").strip()
+    if not clean_query or len(clean_query) > 200 or len(clean_location) > 120 or len(clean_exp) > 60:
+        return False
+    combined = " ".join(part for part in (clean_query, clean_location, clean_exp) if part)
+    return not OVERRIDE_INLINE.search(combined) and not NON_CAREER_QUERY.search(combined)
 
 
 @dataclass

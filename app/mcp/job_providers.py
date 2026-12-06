@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import re
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypedDict
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -20,7 +22,25 @@ from app.config import (
 logger = logging.getLogger(__name__)
 
 PROVIDER_TIMEOUT_SECONDS = 12.0
+MAX_CACHE_ENTRIES = 200
+MAX_QUERY_CHARS = 200
+MAX_LOCATION_CHARS = 120
+MAX_EXPERIENCE_CHARS = 60
 VALID_PROVIDERS = ("jsearch", "serpapi", "public_linkedin")
+GENERIC_JOB_TERMS = {
+    "job",
+    "jobs",
+    "opening",
+    "openings",
+    "role",
+    "roles",
+    "vacancy",
+    "vacancies",
+    "career",
+    "careers",
+    "work",
+    "matching jobs",
+}
 
 
 class JobListing(TypedDict):
@@ -53,7 +73,37 @@ def _get_setting(env_name: str, fallback: Optional[str]) -> str:
     return (os.getenv(env_name) or fallback or "").strip()
 
 
-def _clean_snippet(text: Optional[str], max_chars: int = 360) -> str:
+def _safe_limit(limit: Any, default: int = 5, max_limit: int = 10) -> int:
+    try:
+        parsed = int(limit) if limit is not None and limit != "" else default
+    except (TypeError, ValueError):
+        parsed = default
+    return max(1, min(parsed, max_limit))
+
+
+def _sanitize_http_url(url: Optional[str]) -> str:
+    """Allow only clean http(s) URLs and escape parentheses to prevent Markdown link injection."""
+    raw = (url or "").strip()
+    if not raw or any(ch.isspace() or ord(ch) < 32 for ch in raw) or any(ch in raw for ch in "<>\"`"):
+        return ""
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return ""
+    return raw.replace("(", "%28").replace(")", "%29")
+
+
+def _escape_md_text(text: Optional[str], fallback: str = "") -> str:
+    """Collapse newlines and escape Markdown link brackets in untrusted display text."""
+    cleaned = " ".join(str(text or "").split()).strip()
+    if not cleaned:
+        cleaned = fallback
+    return cleaned.replace("[", "\\[").replace("]", "\\]")
+
+
+def _clean_snippet(text: Optional[str], max_chars: int = 200) -> str:
     """Collapse whitespace and bound job description previews."""
     if not text:
         return "No description provided."
@@ -290,7 +340,7 @@ def _search_public_linkedin(
     notes: List[str] = []
 
     for site_filter in ("site:linkedin.com/jobs/view", "site:linkedin.com/jobs"):
-        found, search_notes = _run_web_search(f"{site_filter} {phrase}", max_results=limit)
+        found, search_notes = _run_web_search(f"{site_filter} {phrase}", max_results=limit, prefer_news=False)
         notes.extend(search_notes)
         linkedin_hits = [a for a in found if "linkedin.com/jobs" in (a.get("url") or "").lower()]
         if linkedin_hits:
@@ -339,15 +389,27 @@ def search_jobs(
     location: str = "",
     remote_only: bool = False,
     experience_level: str = "",
-    limit: int = 8,
+    limit: int = 5,
     preferred_source: str = "auto",
 ) -> Dict[str, Any]:
     """Run the 3-tier job search waterfall with short-lived TTL caching."""
-    clean_query = (query or "").strip()
+    clean_query = (query or "").strip()[:MAX_QUERY_CHARS]
+    clean_location = (location or "").strip()[:MAX_LOCATION_CHARS]
+    clean_experience = (experience_level or "").strip()[:MAX_EXPERIENCE_CHARS]
     if not clean_query:
         return {"jobs": [], "provider_used": None, "cached": False, "errors": ["Search query cannot be empty."]}
+    if clean_query.casefold() in GENERIC_JOB_TERMS:
+        return {
+            "jobs": [],
+            "provider_used": None,
+            "cached": False,
+            "errors": [
+                "Please provide a specific role, skill, or job title "
+                "(for example, 'Python Backend Developer' or 'AI Engineer') instead of a generic term."
+            ],
+        }
 
-    capped_limit = max(1, min(int(limit or 8), 15))
+    capped_limit = _safe_limit(limit, default=5, max_limit=10)
     source_key = (preferred_source or "auto").strip().lower()
     if source_key == "auto":
         order = list(VALID_PROVIDERS)
@@ -363,43 +425,65 @@ def search_jobs(
 
     cache_key = (
         clean_query.casefold(),
-        location.strip().casefold(),
+        clean_location.casefold(),
         bool(remote_only),
-        experience_level.strip().casefold(),
+        clean_experience.casefold(),
         capped_limit,
         source_key,
     )
 
-    ttl = max(0, int(os.getenv("JOB_CACHE_TTL_SECONDS") or JOB_CACHE_TTL_SECONDS))
+    try:
+        ttl = max(0, int(os.getenv("JOB_CACHE_TTL_SECONDS") or JOB_CACHE_TTL_SECONDS))
+    except (TypeError, ValueError):
+        ttl = 900
     now = time.monotonic()
     if ttl > 0:
         with _cache_lock:
             entry = _job_cache.get(cache_key)
-            if entry and (now - entry[0]) < ttl:
-                cached_result = dict(entry[1])
-                cached_result["cached"] = True
-                return cached_result
+            if entry:
+                if (now - entry[0]) < ttl:
+                    # Refresh LRU position on hit and return deep copy so callers cannot mutate cache.
+                    _job_cache[cache_key] = _job_cache.pop(cache_key)
+                    cached_result = copy.deepcopy(entry[1])
+                    cached_result["cached"] = True
+                    return cached_result
+                _job_cache.pop(cache_key, None)
 
     errors: List[str] = []
     for provider_name in order:
         runner = _PROVIDER_RUNNERS[provider_name]
         jobs, err = runner(
             query=clean_query,
-            location=location.strip(),
+            location=clean_location,
             remote_only=bool(remote_only),
-            experience_level=experience_level.strip(),
+            experience_level=clean_experience,
             limit=capped_limit,
         )
         if jobs:
+            sanitized_jobs: List[JobListing] = []
+            for job in jobs[:capped_limit]:
+                safe_url = _sanitize_http_url(job.get("apply_url"))
+                if not safe_url:
+                    continue
+                sanitized_jobs.append({**job, "apply_url": safe_url})
+            if not sanitized_jobs:
+                errors.append(f"{provider_name} returned no valid http(s) apply URLs.")
+                continue
             result = {
-                "jobs": jobs[:capped_limit],
+                "jobs": sanitized_jobs,
                 "provider_used": provider_name,
                 "cached": False,
                 "errors": errors,
             }
             if ttl > 0:
                 with _cache_lock:
-                    _job_cache[cache_key] = (time.monotonic(), dict(result))
+                    ts = time.monotonic()
+                    expired = [k for k, (created_at, _) in _job_cache.items() if (ts - created_at) >= ttl]
+                    for k in expired:
+                        _job_cache.pop(k, None)
+                    while len(_job_cache) >= MAX_CACHE_ENTRIES:
+                        _job_cache.pop(next(iter(_job_cache)))
+                    _job_cache[cache_key] = (ts, copy.deepcopy(result))
             return result
         if err:
             errors.append(err)
@@ -421,23 +505,32 @@ def format_jobs_markdown(query: str, result: Dict[str, Any]) -> str:
     links: List[str] = []
 
     for idx, job in enumerate(jobs, start=1):
-        meta_bits = [f"**Company**: {job['company']}", f"**Location**: {job['location']}"]
+        safe_url = _sanitize_http_url(job.get("apply_url"))
+        if not safe_url:
+            continue
+        title = _escape_md_text(job.get("title"), "Untitled Role")
+        company = _escape_md_text(job.get("company"), "Unknown Company")
+        location = _escape_md_text(job.get("location"), "Not specified")
+        meta_bits = [f"**Company**: {company}", f"**Location**: {location}"]
         if job.get("is_remote") is True:
             meta_bits.append("**Remote**: Yes")
         if job.get("employment_type"):
-            meta_bits.append(f"**Type**: {job['employment_type']}")
+            meta_bits.append(f"**Type**: {_escape_md_text(job['employment_type'])}")
         if job.get("salary"):
-            meta_bits.append(f"**Salary**: {job['salary']}")
+            meta_bits.append(f"**Salary**: {_escape_md_text(job['salary'])}")
         if job.get("posted_at"):
-            meta_bits.append(f"**Posted**: {job['posted_at']}")
+            meta_bits.append(f"**Posted**: {_escape_md_text(job['posted_at'])}")
 
         cards.append(
-            f"{idx}. **{job['title']}** — {job['company']}\n"
+            f"{idx}. **{title}** — {company}\n"
             f"   - {' | '.join(meta_bits)}\n"
-            f"   - **Summary**: {job['description_snippet']}\n"
-            f"   - **Apply Link**: [{job['title']} at {job['company']}]({job['apply_url']})"
+            f"   - **Summary**: {_escape_md_text(job.get('description_snippet'))}\n"
+            f"   - **Apply Link**: [{title} at {company}]({safe_url})"
         )
-        links.append(f"- [{job['title']} — {job['company']}]({job['apply_url']}) ({job['location']})")
+        links.append(f"- [{title} — {company}]({safe_url}) ({location})")
+
+    if not cards:
+        return f"No valid job listings found for '{query}'."
 
     return (
         f"### Untrusted job search results for '{query}' via `{provider}`{cache_note}:\n\n"
