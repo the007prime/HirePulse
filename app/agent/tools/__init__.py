@@ -4,6 +4,7 @@ from app.agent.tools.web_tools import (
     browse_webpage,
     evaluate_github_profile,
     scrape_web_content,
+    search_job_listings,
     search_latest_news,
 )
 
@@ -12,6 +13,7 @@ tools = [
     search_knowledge_base,
     save_user_memory,
     recall_user_memories,
+    search_job_listings,
     search_latest_news,
     browse_webpage,
     scrape_web_content,
@@ -23,6 +25,7 @@ __all__ = [
     "search_knowledge_base",
     "save_user_memory",
     "recall_user_memories",
+    "search_job_listings",
     "search_latest_news",
     "browse_webpage",
     "scrape_web_content",

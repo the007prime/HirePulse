@@ -5,7 +5,7 @@ from app.rag.pipeline import rag_system
 
 @tool
 def search_knowledge_base(query: str, config: RunnableConfig) -> str:
-    """Search uploaded documents (PDF, CSV, Markdown, text, resumes) in this chat's knowledge base."""
+    """Search chunks from large uploaded documents in this chat thread."""
     thread_id = None
     if isinstance(config, dict):
         thread_id = config.get("configurable", {}).get("thread_id")

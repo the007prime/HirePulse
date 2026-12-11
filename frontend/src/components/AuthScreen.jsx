@@ -60,7 +60,7 @@ export default function AuthScreen({ onAuthenticated, initialMessage = "" }) {
         <div className="auth-header">
           <div className="auth-brand-row">
             <span className="brand-dot" />
-            <span className="auth-brand-name">Agentic RAG Chat</span>
+            <span className="auth-brand-name">HirePulse</span>
           </div>
           <h1 className="auth-title">
             {mode === "login" ? "Welcome back" : "Create your account"}
