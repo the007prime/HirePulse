@@ -1,8 +1,19 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import api_router
 from app.config import CORS_ORIGINS
+from app.memory.stm import close_pool, init_db
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    yield
+    close_pool()
+
 
 def create_app() -> FastAPI:
     """Initialize and configure the FastAPI application."""
@@ -10,6 +21,7 @@ def create_app() -> FastAPI:
         title="HirePulse API - AI Job Hunter & Career Agent",
         description="Backend API for resume analysis, career coaching, job search, and memory-backed agentic chat.",
         version="0.1.0",
+        lifespan=lifespan,
     )
 
     app.add_middleware(

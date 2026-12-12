@@ -1,22 +1,35 @@
-"""Lazy tool exports so standalone tools/scrapers can be imported without RAG/DB init."""
-import importlib
-from typing import Any
+from app.agent.tools.rag_tools import search_knowledge_base
+from app.agent.tools.memory_tools import save_user_memory, recall_user_memories
+from app.agent.tools.web_tools import (
+    browse_webpage,
+    evaluate_github_profile,
+    scrape_web_content,
+    search_job_listings,
+    search_latest_news,
+)
 
-_EXPORTS = {
-    "search_knowledge_base": ("app.agent.tools.rag_tools", "search_knowledge_base"),
-    "save_user_memory": ("app.agent.tools.memory_tools", "save_user_memory"),
-    "recall_user_memories": ("app.agent.tools.memory_tools", "recall_user_memories"),
-    "search_latest_news": ("app.agent.tools.web_tools", "search_latest_news"),
-    "browse_webpage": ("app.agent.tools.web_tools", "browse_webpage"),
-    "scrape_web_content": ("app.agent.tools.web_tools", "scrape_web_content"),
-    "evaluate_github_profile": ("app.agent.tools.web_tools", "evaluate_github_profile"),
-    "search_linkedin_jobs": ("app.mcp.client", "search_linkedin_jobs"),
-    "get_linkedin_job_details": ("app.mcp.client", "get_linkedin_job_details"),
-}
+# Default toolset available to the agent
+tools = [
+    search_knowledge_base,
+    save_user_memory,
+    recall_user_memories,
+    search_job_listings,
+    search_latest_news,
+    browse_webpage,
+    scrape_web_content,
+    evaluate_github_profile,
+]
 
 __all__ = [
     "tools",
-    *_EXPORTS.keys(),
+    "search_knowledge_base",
+    "save_user_memory",
+    "recall_user_memories",
+    "search_job_listings",
+    "search_latest_news",
+    "browse_webpage",
+    "scrape_web_content",
+    "evaluate_github_profile",
 ]
 
 

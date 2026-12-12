@@ -162,27 +162,7 @@ export async function uploadDocuments(files, threadId = null) {
   return res.json();
 }
 
-export async function streamChat({
-  threadId,
-  message,
-  onMeta,
-  onToken,
-  onDone,
-  onError,
-  signal,
-}) {
-  const res = await fetch("/api/chat", {
-    method: "POST",
-    headers: authHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({ thread_id: threadId, message }),
-    signal,
-  });
-
-  if (!res.ok) {
-    const detail = await parseErrorDetail(res, `Chat request failed (${res.status})`);
-    throw new ApiError(detail, res.status);
-  }
-
+async function consumeSseStream(res, { onMeta, onStatus, onToken, onCitations, onDone, onError }) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -210,10 +190,64 @@ export async function streamChat({
         }
 
         if (evt.type === "meta" && onMeta) onMeta(evt);
+        else if (evt.type === "status" && onStatus) onStatus(evt);
         else if (evt.type === "token" && onToken) onToken(evt.content);
+        else if (evt.type === "citations" && onCitations) onCitations(evt);
         else if (evt.type === "done" && onDone) onDone(evt);
         else if (evt.type === "error" && onError) onError(evt.error);
       }
     }
   }
+}
+
+export async function streamChat({
+  threadId,
+  message,
+  onMeta,
+  onStatus,
+  onToken,
+  onCitations,
+  onDone,
+  onError,
+  signal,
+}) {
+  const res = await fetch("/api/chat", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ thread_id: threadId, message }),
+    signal,
+  });
+
+  if (!res.ok) {
+    const detail = await parseErrorDetail(res, `Chat request failed (${res.status})`);
+    throw new ApiError(detail, res.status);
+  }
+
+  await consumeSseStream(res, { onMeta, onStatus, onToken, onCitations, onDone, onError });
+}
+
+export async function streamRegenerate({
+  threadId,
+  messageIndex = null,
+  onMeta,
+  onStatus,
+  onToken,
+  onCitations,
+  onDone,
+  onError,
+  signal,
+}) {
+  const res = await fetch("/api/chat/regenerate", {
+    method: "POST",
+    headers: authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ thread_id: threadId, message_index: messageIndex }),
+    signal,
+  });
+
+  if (!res.ok) {
+    const detail = await parseErrorDetail(res, `Regenerate request failed (${res.status})`);
+    throw new ApiError(detail, res.status);
+  }
+
+  await consumeSseStream(res, { onMeta, onStatus, onToken, onCitations, onDone, onError });
 }

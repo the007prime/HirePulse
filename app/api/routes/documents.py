@@ -1,39 +1,65 @@
+import mimetypes
 import os
+import re
 import uuid
 from typing import List, Optional
-from fastapi import APIRouter, File, Form, HTTPException, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 
+from app.auth.security import get_current_user
 from app.config import ALLOWED_EXTENSIONS, MAX_FILE_SIZE
 from app.core.storage import storage
+from app.memory.stm import is_thread_owner, register_user_thread
 from app.rag.loaders import load_bytes
 from app.rag.pipeline import rag_system
 
 router = APIRouter()
+
+_UNSAFE_FILENAME_RE = re.compile(r"(?:^|/|\.\.|\\|\x00)")
+
+
+def _validate_filename(raw_name: str) -> str:
+    """Validate and normalize a filename, rejecting path traversal attempts."""
+    if not raw_name or "\x00" in raw_name or "/" in raw_name or "\\" in raw_name or ".." in raw_name:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    name = os.path.basename(raw_name).strip()
+    if not name or name in {".", ".."}:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    return name
 
 
 @router.post("/documents/upload")
 async def upload_documents(
     files: List[UploadFile] = File(...),
     thread_id: Optional[str] = Form(None),
+    current_user: dict = Depends(get_current_user),
 ):
     """Upload documents directly to MinIO container and index chunks into PGVector."""
     if not files:
         raise HTTPException(status_code=400, detail="No files provided")
 
+    if thread_id and not is_thread_owner(current_user["id"], thread_id):
+        raise HTTPException(status_code=403, detail="Unauthorized access")
+
     active_tid = thread_id or str(uuid.uuid4())
+    register_user_thread(current_user["id"], active_tid)
+
     uploaded_objects = []
     all_parsed_docs = []
     skipped_files = []
 
     for file in files:
-        filename = os.path.basename(file.filename or "")
+        raw_name = os.path.basename(file.filename or "").strip()
+        if not raw_name or ".." in raw_name or "\x00" in raw_name:
+            skipped_files.append({"name": raw_name, "reason": "Invalid filename"})
+            continue
+
+        filename = raw_name
         ext = os.path.splitext(filename)[1].lower()
 
-        if not filename or ext not in ALLOWED_EXTENSIONS:
+        if ext not in ALLOWED_EXTENSIONS:
             skipped_files.append({"name": filename, "reason": f"Unsupported format ({ext or 'none'})"})
             continue
 
-        # Read into memory checking max file size limit
         file_bytes = bytearray()
         size = 0
         try:
@@ -92,17 +118,30 @@ async def upload_documents(
 
 
 @router.get("/documents/{thread_id}/{filename}")
-def download_document(thread_id: str, filename: str):
-    """Download a file directly from MinIO object storage."""
-    object_name = f"{thread_id}/{filename}"
+def download_document(
+    thread_id: str,
+    filename: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """Download a file directly from MinIO object storage (owner-only)."""
+    if not is_thread_owner(current_user["id"], thread_id):
+        raise HTTPException(status_code=403, detail="Access Denied")
+
+    safe_name = _validate_filename(filename)
+    object_name = f"{thread_id}/{safe_name}"
     try:
         content = storage.download_file(object_name)
-        ext = os.path.splitext(filename)[1].lower()
-        media_type = "application/pdf" if ext == ".pdf" else "text/plain"
+        ext = os.path.splitext(safe_name)[1].lower()
+        if ext == ".pdf":
+            media_type = "application/pdf"
+        elif ext == ".docx":
+            media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        else:
+            media_type = mimetypes.guess_type(safe_name)[0] or "text/plain"
         return Response(
             content=content,
             media_type=media_type,
-            headers={"Content-Disposition": f'inline; filename="{filename}"'},
+            headers={"Content-Disposition": f'inline; filename="{safe_name}"'},
         )
     except Exception as e:
         raise HTTPException(status_code=404, detail=f"File not found in storage: {str(e)}")

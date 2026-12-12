@@ -3,11 +3,11 @@ import re
 import uuid
 from typing import Dict, List, Optional
 
-import psycopg
 from langchain_core.documents import Document
 from langchain_postgres.vectorstores import PGVector
 
 from app.config import DATABASE_URL
+from app.memory.stm import get_pool
 from app.rag.embeddings import embeddings
 
 logger = logging.getLogger(__name__)
@@ -25,12 +25,22 @@ class LongTermMemory:
 
     def __init__(self, collection_name: str = "user_long_term_memory"):
         self.collection_name = collection_name
-        self.vectorstore = PGVector(
-            embeddings=embeddings,
-            collection_name=collection_name,
-            connection=get_pg_connection_url(),
-            use_jsonb=True,
-        )
+        self._vectorstore: Optional[PGVector] = None
+
+    @property
+    def vectorstore(self) -> PGVector:
+        if self._vectorstore is None:
+            self._vectorstore = PGVector(
+                embeddings=embeddings,
+                collection_name=self.collection_name,
+                connection=get_pg_connection_url(),
+                use_jsonb=True,
+            )
+        return self._vectorstore
+
+    @vectorstore.setter
+    def vectorstore(self, value: PGVector) -> None:
+        self._vectorstore = value
 
     def add_memory(
         self,
@@ -46,7 +56,7 @@ class LongTermMemory:
 
         uid_str = str(user_id)
 
-        # 1. Fast exact duplicate check via direct DB query (10ms)
+        # 1. Fast exact duplicate check via direct DB query (~10ms)
         try:
             existing_all = self.get_all_memories(user_id=uid_str)
             for m in existing_all:
@@ -68,7 +78,6 @@ class LongTermMemory:
                     doc.page_content = text
                     doc.metadata["category"] = category
                     doc.metadata["user_id"] = uid_str
-                    # In PGVector, replace the existing document
                     if existing_id:
                         self.vectorstore.delete(ids=[str(existing_id)])
                     new_id = str(existing_id) if existing_id else str(uuid.uuid4())
@@ -103,7 +112,10 @@ class LongTermMemory:
                 query_lower = query.lower()
                 query_tokens = set(
                     t for t in re.findall(r"\b\w{3,}\b", query_lower)
-                    if t not in {"what", "when", "where", "which", "who", "whom", "this", "that", "with", "from", "your", "about", "remember", "recall", "tell", "have"}
+                    if t not in {
+                        "what", "when", "where", "which", "who", "whom", "this",
+                        "that", "with", "from", "your", "about", "remember", "recall", "tell", "have",
+                    }
                 )
 
                 scored = []
@@ -124,7 +136,6 @@ class LongTermMemory:
                     scored.sort(key=lambda x: x[0], reverse=True)
                     return [text for _, text in scored[:k]]
 
-                # If query was generic (e.g. "what do you know about me?"), return recent facts
                 if not query_tokens or len(all_memories) <= k:
                     return [m.get("memory", "") for m in all_memories[:k] if m.get("memory")]
         except Exception as exc:
@@ -145,7 +156,7 @@ class LongTermMemory:
     def get_all_memories(self, user_id: str = "default_user") -> List[Dict[str, str]]:
         """List all memories for a user from PGVector."""
         try:
-            with psycopg.connect(DATABASE_URL) as conn:
+            with get_pool().connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -160,7 +171,11 @@ class LongTermMemory:
                     )
                     rows = cur.fetchall()
                     memories = []
-                    for mid, text, meta in rows:
+                    for row in rows:
+                        if isinstance(row, dict):
+                            mid, text, meta = row.get("id"), row.get("document"), row.get("cmetadata")
+                        else:
+                            mid, text, meta = row
                         meta = meta or {}
                         memories.append({
                             "id": str(meta.get("id") or mid),
@@ -172,10 +187,33 @@ class LongTermMemory:
             logger.warning("Error reading all memories from PGVector: %s", exc)
             return []
 
+    def count_memories(self, user_id: str = "default_user") -> int:
+        """Fast SQL count of memories owned by a user."""
+        try:
+            with get_pool().connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT COUNT(*) AS cnt
+                        FROM langchain_pg_embedding e
+                        JOIN langchain_pg_collection c ON e.collection_id = c.uuid
+                        WHERE c.name = %s
+                          AND e.cmetadata->>'user_id' = %s
+                        """,
+                        (self.collection_name, str(user_id)),
+                    )
+                    row = cur.fetchone()
+                    if not row:
+                        return 0
+                    return int(row["cnt"] if isinstance(row, dict) else row[0])
+        except Exception as exc:
+            logger.warning("Error counting memories from PGVector: %s", exc)
+            return 0
+
     def get_recent_memories(self, user_id: str = "default_user", limit: int = 5) -> List[str]:
         """Fast DB query to retrieve user's most recent memories/preferences without calling external embedding APIs."""
         try:
-            with psycopg.connect(DATABASE_URL) as conn:
+            with get_pool().connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -190,14 +228,34 @@ class LongTermMemory:
                         (self.collection_name, str(user_id), limit),
                     )
                     rows = cur.fetchall()
-                    return [r[0] for r in rows if r[0]]
+                    out = []
+                    for r in rows:
+                        val = r["document"] if isinstance(r, dict) else r[0]
+                        if val:
+                            out.append(val)
+                    return out
         except Exception as exc:
             logger.warning("Error reading recent memories from PGVector: %s", exc)
             return []
 
-    def delete_memory(self, memory_id: str) -> bool:
-        """Remove a memory by its unique ID."""
+    def delete_memory(self, memory_id: str, user_id: Optional[str] = None) -> bool:
+        """Remove a memory by its unique ID, enforcing user_id ownership when provided."""
         try:
+            if user_id is not None:
+                with get_pool().connection() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            DELETE FROM langchain_pg_embedding e
+                            USING langchain_pg_collection c
+                            WHERE e.collection_id = c.uuid
+                              AND c.name = %s
+                              AND e.cmetadata->>'user_id' = %s
+                              AND (e.id::text = %s OR e.cmetadata->>'id' = %s)
+                            """,
+                            (self.collection_name, str(user_id), str(memory_id), str(memory_id)),
+                        )
+                        return cur.rowcount > 0
             self.vectorstore.delete(ids=[str(memory_id)])
             return True
         except Exception as exc:
