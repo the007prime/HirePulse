@@ -45,6 +45,17 @@ def build_system_prompt(
         if guidance:
             parts.append(" ".join(guidance))
 
+    shared_tail = (
+        f"{hirepulse_role_context}"
+        f"{GUARDRAIL_INSTRUCTIONS}"
+        f"{MEMORY_GUIDELINES}"
+        f"{WEB_SURFING_GUIDELINES}"
+        f"{LINKEDIN_JOB_SEARCH_GUIDELINES}"
+        f"{GITHUB_EVALUATION_GUIDELINES}"
+        f"{summary_note}"
+        f"{ltm_note}"
+    )
+
     if attached_files:
         if small_doc_context:
             parts.append(

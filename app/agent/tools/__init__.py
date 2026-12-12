@@ -31,3 +31,17 @@ __all__ = [
     "scrape_web_content",
     "evaluate_github_profile",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "tools":
+        loaded = [__getattr__(tool_name) for tool_name in _EXPORTS]
+        globals()["tools"] = loaded
+        return loaded
+    if name not in _EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = _EXPORTS[name]
+    module = importlib.import_module(module_name)
+    value = getattr(module, attr_name)
+    globals()[name] = value
+    return value

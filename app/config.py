@@ -166,3 +166,14 @@ DECIDER_MODEL = os.getenv("DECIDER_MODEL") or "perplexity/pplx-decider-flash-v1.
 ENABLE_SYNC_OUTPUT_REVIEW = os.getenv("ENABLE_SYNC_OUTPUT_REVIEW", "false").lower() in {"true", "1", "yes"}
 ENABLE_JINA_FALLBACK = os.getenv("ENABLE_JINA_FALLBACK", "true").lower() in {"true", "1", "yes"}
 GITHUB_READ_TOKEN = os.getenv("GITHUB_READ_TOKEN")
+
+# LinkedIn / Job Search MCP Configuration
+JSEARCH_API_KEY = os.getenv("JSEARCH_API_KEY")
+JSEARCH_RAPIDAPI_KEY = os.getenv("JSEARCH_RAPIDAPI_KEY")
+SERPAPI_API_KEY = os.getenv("SERPAPI_API_KEY")
+LINKEDIN_MCP_TRANSPORT = os.getenv("LINKEDIN_MCP_TRANSPORT", "streamable-http").strip().lower()
+LINKEDIN_MCP_HOST = os.getenv("LINKEDIN_MCP_HOST", "127.0.0.1").strip()
+LINKEDIN_MCP_PORT = int(os.getenv("LINKEDIN_MCP_PORT", "8001"))
+LINKEDIN_MCP_URL = os.getenv("LINKEDIN_MCP_URL", f"http://{LINKEDIN_MCP_HOST}:{LINKEDIN_MCP_PORT}/mcp")
+LINKEDIN_MCP_AUTH_TOKEN = os.getenv("LINKEDIN_MCP_AUTH_TOKEN")
+JOB_CACHE_TTL_SECONDS = int(os.getenv("JOB_CACHE_TTL_SECONDS", "900"))
