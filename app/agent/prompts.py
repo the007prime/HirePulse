@@ -8,7 +8,9 @@ SYSTEM_PROMPT = (
 )
 
 TOOL_GUIDANCE_BY_NAME = {
-    "search_job_listings": "Use search_job_listings for openings (pass requested roles and location).",
+    "search_linkedin_jobs": "Use search_linkedin_jobs for LinkedIn and live job searches (pass specific role/skills, optional location, remote_only, limit=5).",
+    "get_linkedin_job_details": "Use get_linkedin_job_details to fetch full requirements from a specific job posting URL.",
+    "search_job_listings": "Use search_job_listings for direct ATS board openings (pass requested roles and location).",
     "search_latest_news": "Use search_latest_news for industry news and hiring trends.",
     "scrape_web_content": "Use scrape_web_content for detailed career/company research.",
     "browse_webpage": "Use browse_webpage for a supplied URL.",
@@ -20,7 +22,7 @@ TOOL_GUIDANCE_BY_NAME = {
 
 ANSWER_GUIDANCE = (
     "NEVER invent job postings, company names, URLs, salaries, tech stacks, or experience requirements. "
-    "For job searches, list ONLY openings returned by search_job_listings with their exact clickable [Title](url) link, "
+    "For job searches, list ONLY openings returned by search_linkedin_jobs or search_job_listings with their exact clickable [Title](url) link, "
     "company, location, match (exact/related), eligibility, and snippet if provided; report clearly if empty or if no job tool ran. "
     "End web research with clickable links under ### Sources & Resources. "
     "For GitHub, cite the requested repo, substantiate its stack, and identify missing evidence (such as a missing README). "
@@ -44,17 +46,6 @@ def build_system_prompt(
         guidance = [TOOL_GUIDANCE_BY_NAME[n] for n in bound_tool_names if n in TOOL_GUIDANCE_BY_NAME]
         if guidance:
             parts.append(" ".join(guidance))
-
-    shared_tail = (
-        f"{hirepulse_role_context}"
-        f"{GUARDRAIL_INSTRUCTIONS}"
-        f"{MEMORY_GUIDELINES}"
-        f"{WEB_SURFING_GUIDELINES}"
-        f"{LINKEDIN_JOB_SEARCH_GUIDELINES}"
-        f"{GITHUB_EVALUATION_GUIDELINES}"
-        f"{summary_note}"
-        f"{ltm_note}"
-    )
 
     if attached_files:
         if small_doc_context:

@@ -164,7 +164,7 @@ def _get_model_for_tools(tool_names: List[str]):
 
 
 _DEEP_SCRAPE_RE = re.compile(r"\b(?:scrape|detailed|deep|full|compare|comparison|breakdown|benchmark)\b", re.I)
-_READ_ONLY_EXTERNAL_TOOLS = {"search_knowledge_base", "search_job_listings"}
+_READ_ONLY_EXTERNAL_TOOLS = {"search_knowledge_base", "search_job_listings", "search_linkedin_jobs"}
 
 
 def _select_tool_names(
@@ -196,12 +196,15 @@ def _select_tool_names(
     if external:
         # After reading external pages/tool outputs, disallow memory writes and arbitrary URL browsing.
         if CAP_JOBS in caps:
-            selected.append("search_job_listings")
+            selected.extend(["search_linkedin_jobs", "search_job_listings"])
         if has_attached_files and not has_small_doc_inline:
             selected.append("search_knowledge_base")
         return [n for n in selected if n in _TOOLS_BY_NAME][:3]
 
     if CAP_JOBS in caps:
+        selected.append("search_linkedin_jobs")
+        if "linkedin.com/jobs" in (query_text or "").lower():
+            selected.append("get_linkedin_job_details")
         selected.append("search_job_listings")
     if CAP_GITHUB in caps and not has_github_evidence:
         selected.append("evaluate_github_profile")

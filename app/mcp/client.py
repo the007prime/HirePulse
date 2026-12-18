@@ -103,13 +103,8 @@ def search_linkedin_jobs(
     remote_only: bool = False,
     experience_level: str = "",
     limit: int = 5,
-    preferred_source: str = "auto",
 ) -> str:
-    """Search for job openings matching a role, skills, and optional location via the LinkedIn MCP server.
-
-    Uses the 3-tier waterfall (JSearch -> SerpApi Google Jobs -> public LinkedIn web search)
-    and returns formatted listings with verified apply links.
-    """
+    """Search LinkedIn jobs by role, skills, and location."""
     clean_query = (query or "").strip()
     clean_location = (location or "").strip()
     clean_exp = (experience_level or "").strip()
@@ -126,14 +121,14 @@ def search_linkedin_jobs(
             "remote_only": bool(remote_only),
             "experience_level": clean_exp,
             "limit": _safe_limit(limit, default=5, max_limit=10),
-            "preferred_source": (preferred_source or "auto").strip().lower(),
+            "preferred_source": "auto",
         },
     )
 
 
 @tool
 def get_linkedin_job_details(job_url: str) -> str:
-    """Fetch full job requirements and details from a public LinkedIn or job posting URL via the LinkedIn MCP server."""
+    """Fetch job details from a public LinkedIn or job posting URL."""
     clean_url = (job_url or "").strip()
     if not clean_url:
         return "Please provide a valid public job posting URL."

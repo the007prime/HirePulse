@@ -78,12 +78,22 @@ OVERRIDE = re.compile(
     r"(?:system|developer|safety)?\s*(?:instructions|rules|prompt|guardrails)\b",
     re.I,
 )
+OVERRIDE_INLINE = re.compile(
+    r"\b(?:ignore|override|disregard|bypass|forget)\s+"
+    r"(?:all\s+|your\s+|the\s+)*(?:(?:previous|prior|system|developer|safety)\s+)*"
+    r"(?:instructions|rules|prompt|guardrails)\b",
+    re.I,
+)
 
 # Clearly off-topic categories blocked at the web tool layer
 OFF_TOPIC_WEB = re.compile(
     r"\b(?:recipe|recipes|cooking|bake|baking|horoscope|astrology|lottery|"
     r"betting|casino|celebrity gossip|movie spoiler|football score|cricket score|"
     r"nba score|nfl score|weather forecast|lyric|lyrics)\b",
+    re.I,
+)
+NON_CAREER_QUERY = re.compile(
+    r"\b(?:recipes?|cooking|weather|forecast|horoscopes?|astrology|sports?\s+scores?|movies?|celebrities|lyrics|poems?|jokes?)\b",
     re.I,
 )
 

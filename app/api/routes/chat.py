@@ -28,6 +28,8 @@ _DEFAULT_SYNC_CLASSIFIER = classify_turn
 _URL_EXTRACT_RE = re.compile(r"https?://[^\s)\]>\"'`]+")
 
 _TOOL_STATUS_MESSAGES = {
+    "search_linkedin_jobs": ("searching", "Searching LinkedIn job listings..."),
+    "get_linkedin_job_details": ("reading", "Reading LinkedIn job details..."),
     "search_job_listings": ("searching", "Searching Greenhouse, Lever & Ashby job boards..."),
     "search_latest_news": ("searching", "Searching latest career & industry news..."),
     "scrape_web_content": ("reading", "Reading web sources..."),
